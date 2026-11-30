@@ -14,6 +14,7 @@ import {
   COMMAND_ALIASES,
   COMMAND_NAMES,
   useCommandAliases,
+  resolveModel,
   clip,
   logLines,
   composeActivity,
@@ -495,7 +496,6 @@ function activeCops(s: Sess): Cop[] {
   return out
 }
 
-const DEFAULT_MODEL: Record<Cop, string> = { claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol' } // as insideman-run.sh, codex_insideman.py
 // Claude: what `claude --effort` takes. Codex: what its model cache lists per model (codex-cli 0.172), used when the
 // cache cannot be read.
 const EFFORTS: Record<Cop, string[]> = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] }
@@ -504,7 +504,7 @@ const EFFORTS: Record<Cop, string[]> = { claude: ['low', 'medium', 'high', 'xhig
 function modelOf(s: Sess, cop: Cop): { model: string; effort: string; chosen: { model?: string; effort?: string } } {
   const chosen = s.meta.models?.[cop] ?? {}
   const env = cop === 'claude' ? S.claudeEnv : { model: S.codexEnv.INSIDEMAN_CODEX_MODEL, effort: S.codexEnv.INSIDEMAN_CODEX_EFFORT }
-  return { model: chosen.model ?? env.model ?? DEFAULT_MODEL[cop], effort: chosen.effort ?? env.effort ?? 'medium', chosen }
+  return resolveModel(cop, chosen, env)
 }
 
 /**
@@ -2115,7 +2115,7 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
   if (toks[0] === 'claude' || toks[0] === 'codex') cop = toks.shift() as Cop
   if (!toks.length) return [...(cop ? [cop] : cops.length ? cops : S.defaultCops)].map(show).join('\n') + `\n${usage}`
   if (!cop) {
-    if (cops.length !== 1) return `Both insidemen are on: say which one, e.g. /insideman model codex gpt-6.2-sol high.\n${usage}`
+    if (cops.length !== 1) return `Both insidemen are on: say which one, e.g. /insideman model codex gpt-6.2-astra xhigh.\n${usage}`
     cop = cops[0]!
   }
   const next: { model?: string; effort?: string } = { ...(sess.meta.models?.[cop] ?? {}) }

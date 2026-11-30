@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { KINDS, NO_WAKE_KINDS, KIND_HINTS, logLines, useCommandAliases, projectKey, composeActivity, composeInstructionsUpdate, composeLedgerReplay, composeReviewerHandoff, composeSystem, filterNotes, formatNote, useKinds, formatRow, keyMoment, ledgerFromTranscript, type Note, type RawNote, type RowInput } from '../plugin/hooks/core'
+import { KINDS, NO_WAKE_KINDS, KIND_HINTS, logLines, useCommandAliases, resolveModel, projectKey, composeActivity, composeInstructionsUpdate, composeLedgerReplay, composeReviewerHandoff, composeSystem, filterNotes, formatNote, useKinds, formatRow, keyMoment, ledgerFromTranscript, type Note, type RawNote, type RowInput } from '../plugin/hooks/core'
 
 const raw = (over: Partial<RawNote> = {}): RawNote => ({
   kind: 'unsupported_claim',
@@ -13,6 +13,21 @@ const note = (over: Partial<Note> = {}): Note => ({
   id: 'c1', round: 1, step: 3, kind: 'unsupported_claim', severity: 'concern',
   claim: 'The agent told the user all tests pass but never ran pytest', evidence: 'x'.repeat(20),
   aboutFinalReply: false, status: 'delivered', ...over,
+})
+
+describe('reviewer model settings', () => {
+  test('the built-in settings depend on the backend', () => {
+    expect(resolveModel('codex', {}, {})).toEqual({ model: 'gpt-6.2-astra', effort: 'xhigh', chosen: {} })
+    expect(resolveModel('claude', {}, {})).toEqual({ model: 'claude-opus-5-5', effort: 'medium', chosen: {} })
+  })
+  test('session and environment overrides take precedence independently', () => {
+    const env = { model: 'gpt-6.2-sol', effort: 'high' }
+    const chosen = { effort: 'low' }
+    expect(resolveModel('codex', chosen, env)).toEqual({ model: env.model, effort: 'low', chosen })
+    expect(resolveModel('codex', {}, env)).toEqual({ ...env, chosen: {} })
+    expect(resolveModel('codex', { model: 'gpt-6.2-sol' }, {})).toEqual({ model: 'gpt-6.2-sol', effort: 'xhigh', chosen: { model: 'gpt-6.2-sol' } })
+    expect(resolveModel('codex', {}, { effort: 'medium' })).toEqual({ model: 'gpt-6.2-astra', effort: 'medium', chosen: {} })
+  })
 })
 
 describe('filterNotes', () => {

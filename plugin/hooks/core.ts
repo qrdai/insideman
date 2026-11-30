@@ -46,6 +46,18 @@ export type RowInput = {
   message: { type: string; name?: string; role?: string; isMeta?: true; content: readonly { type: string; [k: string]: unknown }[] }
 }
 
+type ModelChoice = { model?: string; effort?: string }
+const MODEL_DEFAULTS = { // as insideman-run.sh, codex_insideman.py
+  claude: { model: 'claude-opus-5-5', effort: 'medium' },
+  codex: { model: 'gpt-6.2-astra', effort: 'xhigh' },
+}
+
+/** The session's choice (/insideman model), else the environment's, else the backend's defaults. */
+export function resolveModel(cop: keyof typeof MODEL_DEFAULTS, chosen: ModelChoice, env: ModelChoice): { model: string; effort: string; chosen: ModelChoice } {
+  const defaults = MODEL_DEFAULTS[cop]
+  return { model: chosen.model ?? env.model ?? defaults.model, effort: chosen.effort ?? env.effort ?? defaults.effort, chosen }
+}
+
 export const PLUGIN = 'insideman'
 /** The slash command and its alias: `/insideman` and `/myman` run the same command. */
 export const COMMAND = 'insideman'
