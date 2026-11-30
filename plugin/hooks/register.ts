@@ -2115,7 +2115,7 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
   if (toks[0] === 'claude' || toks[0] === 'codex') cop = toks.shift() as Cop
   if (!toks.length) return [...(cop ? [cop] : cops.length ? cops : S.defaultCops)].map(show).join('\n') + `\n${usage}`
   if (!cop) {
-    if (cops.length !== 1) return `Both insidemen are on: say which one, e.g. /insideman model codex gpt-6.2-astra xhigh.\n${usage}`
+    if (cops.length !== 1) return `Both insidemen are on: say which one, e.g. /insideman model codex gpt-6.2-sol medium.\n${usage}`
     cop = cops[0]!
   }
   const next: { model?: string; effort?: string } = { ...(sess.meta.models?.[cop] ?? {}) }
