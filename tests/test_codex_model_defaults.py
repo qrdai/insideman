@@ -15,11 +15,11 @@ import codex_insideman as cc
 class ModelDefaultsTest(unittest.TestCase):
     def test_resident_and_attach_agree_on_defaults_and_environment_overrides(self):
         for env, model, effort in [
-            ({}, 'gpt-6.2-sol', 'medium'),
-            ({'INSIDEMAN_CODEX_MODEL': '', 'INSIDEMAN_CODEX_EFFORT': ''}, 'gpt-6.2-sol', 'medium'),
-            ({'INSIDEMAN_CODEX_MODEL': 'gpt-6.2-astra'}, 'gpt-6.2-astra', 'medium'),
-            ({'INSIDEMAN_CODEX_EFFORT': 'xhigh'}, 'gpt-6.2-sol', 'xhigh'),
-            ({'INSIDEMAN_CODEX_MODEL': 'gpt-6.2-astra', 'INSIDEMAN_CODEX_EFFORT': 'xhigh'}, 'gpt-6.2-astra', 'xhigh'),
+            ({}, 'gpt-6.2-astra', 'high'),
+            ({'INSIDEMAN_CODEX_MODEL': '', 'INSIDEMAN_CODEX_EFFORT': ''}, 'gpt-6.2-astra', 'high'),
+            ({'INSIDEMAN_CODEX_MODEL': 'gpt-6.2-sol'}, 'gpt-6.2-sol', 'high'),
+            ({'INSIDEMAN_CODEX_EFFORT': 'xhigh'}, 'gpt-6.2-astra', 'xhigh'),
+            ({'INSIDEMAN_CODEX_MODEL': 'gpt-6.2-sol', 'INSIDEMAN_CODEX_EFFORT': 'medium'}, 'gpt-6.2-sol', 'medium'),
         ]:
             with self.subTest(env=env), tempfile.TemporaryDirectory() as session, patch.dict(os.environ, env, clear=True), patch.object(cc, 'user_mcp_servers', return_value=[]):
                 state = Path(cc.state_dir(session))
@@ -36,15 +36,18 @@ class ModelDefaultsTest(unittest.TestCase):
 
     def test_session_override_and_reset_restore_the_bridge_environment_or_defaults(self):
         for env, model, effort in [
-            ({}, 'gpt-6.2-sol', 'medium'),
-            ({'INSIDEMAN_CODEX_MODEL': 'gpt-6.2-astra', 'INSIDEMAN_CODEX_EFFORT': 'xhigh'}, 'gpt-6.2-astra', 'xhigh'),
+            ({}, 'gpt-6.2-astra', 'high'),
+            ({'INSIDEMAN_CODEX_MODEL': 'gpt-6.2-sol', 'INSIDEMAN_CODEX_EFFORT': 'medium'}, 'gpt-6.2-sol', 'medium'),
         ]:
             with self.subTest(env=env), tempfile.TemporaryDirectory() as session, patch.dict(os.environ, env, clear=True):
                 state = Path(cc.state_dir(session))
                 state.mkdir(parents=True)
                 cop = bridge.CodexInsideman(session, str(state), '/project', -1, '/sent', '/inbox')
+                other_model = 'gpt-6.2-sol' if model == 'gpt-6.2-astra' else 'gpt-6.2-astra'
                 for choice, expected in [
                     ({'effort': 'low'}, (model, 'low')),
+                    ({'model': other_model}, (other_model, effort)),
+                    ({'model': other_model, 'effort': 'xhigh'}, (other_model, 'xhigh')),
                     ({}, (model, effort)),
                 ]:
                     (state / 'model.json').write_text(json.dumps(choice))

@@ -49,7 +49,7 @@ export type RowInput = {
 type ModelChoice = { model?: string; effort?: string }
 const MODEL_DEFAULTS = { // as insideman-run.sh, codex_insideman.py
   claude: { model: 'claude-opus-5-5', effort: 'medium' },
-  codex: { model: 'gpt-6.2-sol', effort: 'medium' },
+  codex: { model: 'gpt-6.2-astra', effort: 'high' },
 }
 
 /** The session's choice (/insideman model), else the environment's, else the backend's defaults. */

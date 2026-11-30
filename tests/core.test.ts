@@ -17,16 +17,17 @@ const note = (over: Partial<Note> = {}): Note => ({
 
 describe('reviewer model settings', () => {
   test('the built-in settings depend on the backend', () => {
-    expect(resolveModel('codex', {}, {})).toEqual({ model: 'gpt-6.2-sol', effort: 'medium', chosen: {} })
+    expect(resolveModel('codex', {}, {})).toEqual({ model: 'gpt-6.2-astra', effort: 'high', chosen: {} })
     expect(resolveModel('claude', {}, {})).toEqual({ model: 'claude-opus-5-5', effort: 'medium', chosen: {} })
   })
   test('session and environment overrides take precedence independently', () => {
-    const env = { model: 'gpt-6.2-astra', effort: 'xhigh' }
+    const env = { model: 'gpt-6.2-sol', effort: 'medium' }
     const chosen = { effort: 'low' }
     expect(resolveModel('codex', chosen, env)).toEqual({ model: env.model, effort: 'low', chosen })
     expect(resolveModel('codex', {}, env)).toEqual({ ...env, chosen: {} })
-    expect(resolveModel('codex', { model: 'gpt-6.2-astra' }, {})).toEqual({ model: 'gpt-6.2-astra', effort: 'medium', chosen: { model: 'gpt-6.2-astra' } })
-    expect(resolveModel('codex', {}, { effort: 'xhigh' })).toEqual({ model: 'gpt-6.2-sol', effort: 'xhigh', chosen: {} })
+    expect(resolveModel('codex', { model: 'gpt-6.2-astra' }, env)).toEqual({ model: 'gpt-6.2-astra', effort: env.effort, chosen: { model: 'gpt-6.2-astra' } })
+    expect(resolveModel('codex', { model: 'gpt-6.2-sol' }, {})).toEqual({ model: 'gpt-6.2-sol', effort: 'high', chosen: { model: 'gpt-6.2-sol' } })
+    expect(resolveModel('codex', {}, { effort: 'xhigh' })).toEqual({ model: 'gpt-6.2-astra', effort: 'xhigh', chosen: {} })
   })
 })
 

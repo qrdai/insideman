@@ -48,7 +48,7 @@ Four design principles keep it useful instead of noisy or slow:
 1. **Full live context, end to end.** One long-lived reviewer session (Codex by default, Claude, or both) receives the main agent's complete context as it happens—every message you send, the main agent's thinking, every tool call and tool output, compactions, and every reply (as text: images and documents appear as placeholders). It retains your verbatim instructions and standing rules even across compactions.
 2. **Verifies independently.** It never takes the main agent's word for anything. It inspects files, `git diff`, and logs in its own read-only sandbox before speaking.
 3. **Quiet by default.** No style nits, no alternative designs, no plans of its own, no interrupting work in progress. Most turns it says nothing; it speaks only when the main agent has **already** made a concrete, evidence-backed mistake.
-4. **Non-blocking.** By default, insideman runs completely asynchronously in the background—it **never blocks** the main agent or slows down your session (synchronous waiting via `INSIDEMAN_SYNC_BACKLOG` is opt-in). The Codex reviewer defaults to `gpt-6.2-sol` at `medium` effort (the Claude reviewer also uses `medium` effort). It flushes key moments in 1.5 s and batches routine activity every 30 s. You can choose `low` effort (`/insideman model … low`) or a faster / open-source model supported by your Claude Code or Codex endpoint for quicker mid-turn feedback and lower cost.
+4. **Non-blocking.** By default, insideman runs completely asynchronously in the background—it **never blocks** the main agent or slows down your session (synchronous waiting via `INSIDEMAN_SYNC_BACKLOG` is opt-in). The Codex reviewer defaults to `gpt-6.2-astra` at `high` effort (the Claude reviewer uses `medium` effort). It flushes key moments in 1.5 s and batches routine activity every 30 s. You can choose `low` effort (`/insideman model … low`) or a faster / open-source model supported by your Claude Code or Codex endpoint for quicker mid-turn feedback and lower cost.
 
 > [!NOTE]
 > **Intentional trade-off:** reading the main agent's reasoning can anchor a reviewer, which is why many diff reviewers hide the author's rationale. insideman needs the full conversation to check claims and user instructions, and counters anchoring with strict evidence rules and a cross-model default (Codex watching Claude).
@@ -125,7 +125,7 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 | Variable | Default | Purpose |
 |---|---|---|
 | `INSIDEMAN_BACKENDS` | `codex` | Backends for new sessions: `codex`, `claude`, `claude,codex`, or `both` |
-| `INSIDEMAN_CODEX_MODEL`, `INSIDEMAN_CODEX_EFFORT`, `INSIDEMAN_CODEX_BIN` | `gpt-6.2-sol`, `medium`, `codex` on `PATH` | Codex insideman model, effort, and binary |
+| `INSIDEMAN_CODEX_MODEL`, `INSIDEMAN_CODEX_EFFORT`, `INSIDEMAN_CODEX_BIN` | `gpt-6.2-astra`, `high`, `codex` on `PATH` | Codex insideman model, effort, and binary |
 | `INSIDEMAN_CODEX_PARALLEL_REVIEW` | `0` | Set to `1` to allow the Codex insideman to delegate independent review checks to Codex subagents |
 | `INSIDEMAN_MODEL`, `INSIDEMAN_EFFORT` | `claude-opus-5-5`, `medium` | Claude insideman model and effort |
 | `INSIDEMAN_REVIEW_MODE` | `stream` | `stream`, `turn`, or `agent-end` |

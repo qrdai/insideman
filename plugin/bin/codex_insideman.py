@@ -48,11 +48,11 @@ ENV_KEEP = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "TERM"
 
 
 def model():
-    return os.environ.get("INSIDEMAN_CODEX_MODEL") or "gpt-6.2-sol"
+    return os.environ.get("INSIDEMAN_CODEX_MODEL") or "gpt-6.2-astra"
 
 
 def effort():
-    return os.environ.get("INSIDEMAN_CODEX_EFFORT") or "medium"
+    return os.environ.get("INSIDEMAN_CODEX_EFFORT") or "high"
 
 
 def codex_bin():
