@@ -41,6 +41,7 @@ NOTE_TOOLS = {"mcp__notes__send_note": "send_note", "mcp__notes__retract_note": 
               "mcp__notes__reply_to_user": "reply_to_user", "mcp__notes__remember_instruction": "remember_instruction"}
 MAX_START_FAILURES = 5  # in a row: the bridge gives up and reports it
 RESTART_WAIT_S = 900  # a restart (new prompt or model) lets the insideman finish what it took in, a final review included
+HANDOFF_ACK_RETRY_S = 10  # time for the mod's serialized event handler to write the context snapshot
 
 out_lock = threading.RLock()
 mod_dead = threading.Event()
@@ -337,6 +338,11 @@ class CodexInsideman:
         import codex_insideman  # beside this file
         self.cc = codex_insideman
         self.parallel_review = self.cc.parallel_review(sess_dir)
+        self.awaiting_handoff = bool(self.cc.thread_record(sess_dir).get("handoffPending"))
+        self.handoff_token = None
+        self.handoff_prior = None
+        self.handoff_at = 0.0
+        self.handoff_requests = 0
         self.sess_dir, self.state, self.main_cwd = sess_dir, state, main_cwd
         self.lock_fd, self.sent_dir, self.inbox = lock_fd, sent_dir, inbox
         prof = os.environ.get("INSIDEMAN_PROFILE") or ""
@@ -347,6 +353,7 @@ class CodexInsideman:
         self.thread_id = None
         self.turn_id = None
         self.done_turns = []  # turns seen to complete, so a late answer to turn/start does not reopen one
+        self.failed_turns = set()
         self.last_output = time.time()
         self.start_failures = 0
         self.retry_at = 0.0
@@ -367,7 +374,31 @@ class CodexInsideman:
     def thread_file(self):
         return os.path.join(self.state, "thread.json")
 
+    def switch_pending(self):
+        target = self.cc.target_parallel_review(self.sess_dir)
+        return target != self.parallel_review or target != self.cc.parallel_review(self.sess_dir)
+
+    def write_thread_record(self, record):
+        tmp = self.thread_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        os.replace(tmp, self.thread_file())
+
+    def announce_ready(self, new=False, fallback=False):
+        extra = {}
+        if self.awaiting_handoff:
+            self.handoff_token = secrets.token_hex(16)
+            self.handoff_at = time.time()
+            self.handoff_requests += 1
+            extra = {"handoff": self.handoff_prior, "handoffToken": self.handoff_token}
+        emit("ready", session_id=self.thread_id, new=new, fallback=fallback, parallel_review=self.parallel_review, **extra)
+
+    def accepts_handoff(self, msg):
+        return (self.awaiting_handoff and self.handoff_token and msg.get("type") == "handoff"
+                and msg.get("threadId") == self.thread_id and msg.get("handoffToken") == self.handoff_token)
+
     def start(self):
+        self.parallel_review = self.cc.target_parallel_review(self.sess_dir)
         # this session's model and effort (/insideman model) over the environment's; codex_insideman reads os.environ
         chosen = chosen_model(self.state)
         for key, var in (("model", "INSIDEMAN_CODEX_MODEL"), ("effort", "INSIDEMAN_CODEX_EFFORT")):
@@ -382,7 +413,7 @@ class CodexInsideman:
             self.gen += 1  # a send under way for the previous process records nothing
             self.requeue_locked()  # what it took and did not see through goes back to the inbox now
         try:
-            proc = subprocess.Popen(self.cc.app_server_argv(self.sess_dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            proc = subprocess.Popen(self.cc.app_server_argv(self.sess_dir, self.parallel_review), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, bufsize=1, cwd=work, env=self.cc.env(),
                                     pass_fds=[self.lock_fd])
         except OSError as e:  # no codex binary, say: a failed start, tried again later like any other
@@ -403,6 +434,7 @@ class CodexInsideman:
             self.busy = False
             self.turn_id = None
             self.thread_id = None
+            self.handoff_token = None
             self.last_write_at = self.last_result_at = 0.0
             self.unprocessed = []
         self.started_at = time.time()
@@ -443,15 +475,18 @@ class CodexInsideman:
         except (BrokenPipeError, ValueError, OSError):
             return
         try:
-            params = self.cc.thread_params(self.sess_dir, self.main_cwd, self.profile_json)
+            params = self.cc.thread_params(self.sess_dir, self.main_cwd, self.profile_json, self.parallel_review)
         except Exception as e:  # e.g. a Codex config that cannot be read: refused, not inherited (codex_insideman.py)
             return self.give_up(proc, f"thread settings failed: {e}")
-        tid = None
-        try:
-            with open(self.thread_file(), encoding="utf-8") as f:
-                tid = json.load(f).get("threadId")
-        except (OSError, ValueError, AttributeError):
-            tid = None
+        record = self.cc.thread_record(self.sess_dir)
+        tid = record.get("threadId")
+        handoff = record.get("previousThreadId") if record.get("handoffPending") else None
+        if record.get("handoffPending") and (not isinstance(handoff, str) or not handoff):
+            return self.give_up(proc, "thread/resume has a pending handoff without a previous thread id")
+        if tid and (record.get("parallelReview") is True) != self.parallel_review:
+            # Codex's tool set is fixed for a thread, even on thread/fork. Keep the old conversation on disk and
+            # create a new designated reviewer. The mod reconstructs its context before any queued activity.
+            handoff, tid = handoff or tid, None
         fallback = False
         if tid:
             r = self.call("thread/resume", {"threadId": tid, **params}, 120)
@@ -473,15 +508,31 @@ class CodexInsideman:
             tid = ((r.get("result") or {}).get("thread") or {}).get("id")
             if not tid:
                 return self.give_up(proc, f"thread/start failed: {json.dumps(r.get('error'))[:300]}")
-            tmp = self.thread_file() + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"threadId": tid, "at": time.time(), "parallelReview": self.parallel_review}, f)
-            os.replace(tmp, self.thread_file())
+            if proc is not self.proc:
+                return
+            if self.cc.target_parallel_review(self.sess_dir) != self.parallel_review:
+                # A newer choice arrived before this new thread became designated. Leave the old record intact.
+                proc.planned = True
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                return
+            record = {"threadId": tid, "at": time.time(), "parallelReview": self.parallel_review}
+            if handoff:
+                record.update(previousThreadId=handoff, handoffPending=True)
+            try:
+                self.write_thread_record(record)
+            except OSError as e:
+                return self.give_up(proc, f"thread/start could not record its parent: {e}")
         if proc is not self.proc:
             return
         self.thread_id = tid
+        self.awaiting_handoff = bool(handoff)
+        self.handoff_prior = handoff
+        self.handoff_requests = 0
         self.ready = True
-        emit("ready", session_id=tid, new=new, fallback=fallback, parallel_review=self.parallel_review)
+        self.announce_ready(new, fallback)
 
     def give_up(self, proc, text):
         emit("log", text="codex: " + text)
@@ -492,6 +543,8 @@ class CodexInsideman:
 
     def read_stdout(self, proc):
         for line in proc.stdout:
+            if proc is not self.proc:
+                continue
             try:
                 m = json.loads(line)
             except ValueError:
@@ -553,16 +606,20 @@ class CodexInsideman:
         elif method == "turn/completed":
             turn = p.get("turn") or {}
             now = time.time()
+            status = turn.get("status")
             with self.state_lock:
                 self.done_turns = (self.done_turns + [turn.get("id")])[-50:]
+                if status != "completed":
+                    self.failed_turns.add(turn.get("id"))
+                self.failed_turns.intersection_update(self.done_turns)
                 if self.turn_id in (None, turn.get("id")):
                     self.turn_id = None
                     self.busy = False
             self.last_result_at = now
-            self.start_failures = 0  # a turn completed: the insideman works
+            if not self.awaiting_handoff:
+                self.start_failures = 0  # a turn completed: the insideman works
             self.confirm(turn.get("id"))
             write_status(self.state, self)
-            status = turn.get("status")
             emit("turn_end", cost=None, is_error=status == "failed", subtype=status, tokens=self.tokens)
         elif method == "item/completed":
             item = p.get("item") or {}
@@ -594,14 +651,48 @@ class CodexInsideman:
             keep = []
             for path, tid in self.sent:
                 if tid == turn_id:
-                    try:
-                        os.remove(path)
-                    except FileNotFoundError:
-                        pass
+                    self.finish_message(path, tid)
                 else:
                     keep.append((path, tid))
             self.sent = keep
             self.unprocessed = [t for t in self.unprocessed if t != turn_id]
+
+    def finish_message(self, path, turn_id):
+        """Confirm an inbox file, including the durable first turn of a replacement reviewer."""
+        name = os.path.basename(path)
+        if self.awaiting_handoff and name == f"handoff-{self.handoff_token}.json":
+            if turn_id in self.failed_turns:
+                # A failed first turn cannot certify a handoff. It may have sent notes or completed a FINAL
+                # before failing, so ask the mod for fresh context rather than repeating that snapshot.
+                self.start_failures += 1
+                self.retry_at = time.time() + min(300, 5 * 2 ** self.start_failures)
+                self.handoff_at = 0.0
+                emit("log", text="codex: handoff turn did not complete; requesting fresh context")
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                return
+            record = self.cc.thread_record(self.sess_dir)
+            try:
+                if record.get("threadId") != self.thread_id:
+                    raise ValueError("the designated thread record changed during handoff")
+                record.pop("handoffPending", None)
+                self.write_thread_record(record)
+            except (OSError, ValueError) as e:
+                # Do not deliver ordinary activity without durable completion. A fresh snapshot on retry also
+                # avoids replaying a FINAL that was completed by the preceding handoff turn.
+                self.start_failures += 1
+                self.retry_at = time.time() + min(300, 5 * 2 ** self.start_failures)
+                self.handoff_at = 0.0
+                emit("log", text=f"codex: handoff finished but its record could not be updated: {e}; retrying")
+            else:
+                self.awaiting_handoff = False
+                self.start_failures = 0
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
     def requeue(self):
         with self.state_lock:
@@ -666,7 +757,8 @@ class CodexInsideman:
                 self.sent.append((moved, into))
                 self.unprocessed.append(into)
         if done:
-            os.remove(path)
+            with self.state_lock:
+                self.finish_message(path, into)
         self.last_write_at = write_at
         return True
 
@@ -696,11 +788,13 @@ class CodexInsideman:
                 self.proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait(timeout=10)
 
 
 def write_status(state, cop):
     """state/bridge-status.json, replaced whole: what bin/wait-insideman.py reads to tell whether the insideman has caught up."""
-    st = {"at": time.time(), "alive": cop.alive(), "busy": bool(cop.busy), "last_output": cop.last_output,
+    changing = isinstance(cop, CodexInsideman) and (cop.awaiting_handoff or cop.switch_pending())
+    st = {"at": time.time(), "alive": cop.alive(), "busy": bool(cop.busy or changing), "last_output": cop.last_output,
           "last_write": cop.last_write_at, "last_result": cop.last_result_at, "unprocessed": len(cop.unprocessed),
           "start_failures": cop.start_failures}
     tmp = os.path.join(state, f"bridge-status.json.{threading.get_ident()}.tmp")  # the reader thread writes it too
@@ -810,6 +904,18 @@ def take_inbox(inbox, owner):
     return out
 
 
+def handoff_text(msg, waiting):
+    """Replay a still-open FINAL only when it is not already in the ordinary activity queue."""
+    text = str(msg.get("text", ""))
+    final_id = msg.get("finalId")
+    if final_id and msg.get("finalText") and not any(
+            queued.get("type") == "activity" and (queued.get("finalId") == final_id or
+                f"## FINAL · final_id {final_id}" in str(queued.get("text", "")).splitlines())
+            for _, queued in waiting):
+        text += "\n\n" + msg["finalText"]
+    return text
+
+
 def main():
     sess_dir, insideman_id, mode, main_cwd = sys.argv[1:5]
     owner = sys.argv[5] if len(sys.argv) > 5 else ""
@@ -903,6 +1009,8 @@ def main():
             stop()
         if cop.start_failures >= MAX_START_FAILURES:
             close_permit(state)
+            if backend == "codex" and cop.alive():  # handoff failures can occur in an otherwise live app-server
+                cop.close(wait=30)
             emit("failed", text=f"the insideman failed to start {cop.start_failures} times in a row")
             return
         if permit_hold and (not cop.alive() or cop.quiet(0.5) or time.time() > permit_until):
@@ -913,6 +1021,14 @@ def main():
             permit_hold = False
             close_permit(state)
         waiting = take_inbox(inbox, owner)
+        for path, msg in [w for w in waiting if w[1].get("type") == "parallel"]:
+            # The choice itself is durable in parallel.json; a repeated command also retries a failed transition.
+            os.remove(path)
+            if backend == "codex":
+                cop.start_failures = 0
+                cop.retry_at = 0.0
+                cop.handoff_requests = 0
+                cop.handoff_at = 0.0
         for path, msg in [w for w in waiting if w[1].get("type") == "restart"]:
             # before the messages queued ahead of it, so they reach the restarted insideman (a new prompt or model);
             # new settings are also a new chance for an insideman that failed to start: no backoff wait for them
@@ -923,8 +1039,14 @@ def main():
         for path, msg in [w for w in waiting if w[1].get("type") == "stop"]:
             os.remove(path)
             stop()  # before any activity: a stop never waits behind a message
+        parallel_pending = backend == "codex" and cop.switch_pending()
+        handing_off = backend == "codex" and cop.awaiting_handoff
+        if backend == "codex" and cop.ready:
+            for path, msg in [w for w in waiting if w[1].get("type") == "handoff"]:
+                if not cop.accepts_handoff(msg):
+                    os.remove(path)  # an already completed or superseded handoff is not an activity message
         for path, msg in [w for w in waiting if w[1].get("type") == "activity"]:
-            if restart_wanted:
+            if restart_wanted or parallel_pending or handing_off:
                 continue  # it waits for the restart
             if permit_hold:
                 continue  # the user's own turn runs alone: activity waits, in order, until it ends
@@ -944,13 +1066,39 @@ def main():
             write_status(state, cop)  # at once: a waiting hook must not read the idle status from before it
             status_at = time.time()
             break  # one message per pass, so a burst is not merged into one write
-        if restart_wanted and (not cop.alive() or cop.quiet(3)):
-            cop.close(wait=RESTART_WAIT_S)
-            cop.retry_at = 0.0  # asked for (a new prompt or model): no backoff left by a start that failed before
-            if cop.can_start():
+        if restart_wanted or parallel_pending:
+            # Never end a starting handshake or a user-permit turn just to switch modes. Once the old reviewer
+            # is quiet, stop its app-server before starting the replacement under the same bridge lock.
+            idle = not cop.alive() or ((backend != "codex" or cop.ready) and cop.quiet(3))
+            if idle and (backend != "codex" or not permit_hold):
+                cop.close(wait=RESTART_WAIT_S)
+                if restart_wanted:
+                    cop.retry_at = 0.0  # an explicitly requested restart permits a retry of failed settings
+                if not cop.alive() and cop.can_start():
+                    cop.start()
+                    restart_wanted = False
+                    emit("log", text="insideman restarting on the requested settings")
+        elif handing_off:
+            if not cop.alive() and cop.can_start():
                 cop.start()
-                restart_wanted = False
-                emit("log", text="insideman restarted with a rebuilt system prompt")
+            elif cop.ready and not cop.busy and cop.can_start():
+                for path, msg in waiting:
+                    if cop.accepts_handoff(msg):
+                        if cop.send(path, handoff_text(msg, waiting)):
+                            cop.handoff_requests = 0
+                        else:
+                            cop.start_failures += 1
+                            cop.retry_at = time.time() + min(300, 5 * 2 ** cop.start_failures)
+                        write_status(state, cop)
+                        status_at = time.time()
+                        break  # other waiting activity is not delivered until this context turn completes
+                else:
+                    if time.time() - cop.handoff_at >= HANDOFF_ACK_RETRY_S:
+                        if cop.handoff_requests >= MAX_START_FAILURES:
+                            emit("log", text="codex: did not receive the handoff context; retry /insideman parallel")
+                            cop.start_failures = MAX_START_FAILURES
+                        else:
+                            cop.announce_ready()  # a failed or lost acknowledgement can be regenerated by the mod
         time.sleep(0.25)
 
 

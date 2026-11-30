@@ -104,6 +104,7 @@ You can talk to your insideman privately at any time—its replies are shown onl
 | `/insideman list` · `forget <id>` | List or remove standing instructions |
 | `/insideman goal <condition>` · `goal clear` | Set or clear a session goal—verified by checking, not just reading the chat |
 | `/insideman use claude\|codex\|both` | Switch which backend(s) watch this session |
+| `/insideman parallel [on\|off]` | Show or change the Codex reviewer's ability to delegate to subagents in this session |
 | `/insideman model [claude\|codex] [<model>] [<effort>\|default]` | View or change an insideman's model and effort for this session |
 | `/insideman attach [claude\|codex]` | Print the command to open the insideman's own session in a terminal |
 | `/insideman off` · `on` | Pause or resume the insideman for this session |
@@ -143,7 +144,11 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 
 </details>
 
-To enable parallel review for a new Claude Code session, use `INSIDEMAN_CODEX_PARALLEL_REVIEW=1 claude`. To enable it for future sessions, add `"INSIDEMAN_CODEX_PARALLEL_REVIEW": "1"` to the `env` object in `~/.claude/settings.json`. Check `/insideman` for `parallel review on` after the reviewer starts. Codex retains its original subagent tool set on resume, so existing reviewers keep their recorded mode (serial for reviewers created before this feature). Changing the mode requires a fresh Claude session. Resuming or attaching to an existing reviewer keeps its history and original mode.
+Use `/insideman parallel on` or `/insideman parallel off` to change the mode in your current Claude Code conversation. `/insideman` shows the effective mode and any pending change. The command keeps the current session's choice on resume. If the reviewer is busy, it finishes its turn first. If the reviewer is attached in another terminal, the switch waits until you leave that terminal.
+
+Codex retains its original subagent tool set on resume, so switching modes starts a new Codex reviewer thread after the old one finishes. The main Claude conversation, note IDs and replies, ledger, standing instructions, goal and queued activity stay in place. The new reviewer receives the current review records and can read the main transcript. The old Codex thread remains on disk, but its full private conversation is not automatically copied into the new thread. A repeated command for the current mode does not replace the reviewer.
+
+For new sessions without a session-local choice, set `INSIDEMAN_CODEX_PARALLEL_REVIEW=1` in your shell or `"INSIDEMAN_CODEX_PARALLEL_REVIEW": "1"` in the `env` object in `~/.claude/settings.json`. An existing reviewer keeps its recorded mode until you change it with the command.
 
 ## Architecture & internals
 

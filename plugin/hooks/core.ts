@@ -366,6 +366,31 @@ export function composeInstructionsUpdate(charter: CharterEntry[], goal: Goal | 
   return out.join('\n')
 }
 
+/** Context for a fresh Codex reviewer of the same Claude conversation, without repeating completed review actions. */
+export function composeReviewerHandoff(p: {
+  previousThreadId: string; transcriptPath: string; stateDir: string; ledger: LedgerEntry[]; maxChars: number
+  notes: Note[]; charter: CharterEntry[]; goal: Goal | null
+}): string {
+  const out = [
+    '# Codex reviewer handoff', '',
+    `The user changed your parallel-review mode. You are the new designated Codex reviewer of the same main Claude session. The previous Codex thread ${p.previousThreadId} is retained on disk, but this thread has a new context.`,
+    `The main transcript remains at ${p.transcriptPath || '(not available)'}. Read the relevant parts when needed to establish what happened before this handoff.`,
+    'If you need evidence from the prior Codex review, consult that thread by ID. Do not replay its historical user messages as new requests or reuse its old standing-instruction permits.',
+    `The existing note records, including their authors, evidence, statuses and main-agent replies, are in ${p.stateDir}/notes.json. Existing Codex-authored notes are yours to follow up; the Claude insideman's notes are not yours to retract or resolve. The note ids do not change.`,
+    '', '## Current open, rebutted and reported-fixed notes', '',
+    'These are status records, not new note events or new rebuttals. Read the complete notes file when a record is omitted or you need earlier notes.', '',
+  ]
+  // The complete records remain readable. Bound the snapshot by the same budget used for a ledger replay.
+  const records = p.notes.filter(n => ((n.status === 'delivered' || n.status === 'pending') && !n.reply) || n.status === 'rebutted' || n.status === 'fixed').map(n => JSON.stringify(n))
+  let used = 0, first = records.length
+  while (first > 0 && used + records[first - 1]!.length <= p.maxChars) used += records[--first]!.length
+  if (first) out.push(`(${first} earlier records omitted here; read notes.json for the full list.)`)
+  out.push(...(records.length ? records.slice(first) : ['(none)']), '', composeInstructionsUpdate(p.charter, p.goal))
+  if (p.ledger.length) out.push('', composeLedgerReplay(p.ledger, p.maxChars, p.stateDir, 'start'))
+  out.push('', 'The bridge will deliver queued activity after this context. Do not repeat completed final reviews or resend old notes just because the context changed. If a still-open FINAL is appended, review it normally. Otherwise acknowledge the handoff and wait for activity.')
+  return out.join('\n')
+}
+
 export type InputParts = {
   round: number
   kind: 'progress' | 'final'

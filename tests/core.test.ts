@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { KINDS, NO_WAKE_KINDS, KIND_HINTS, logLines, useCommandAliases, projectKey, composeActivity, composeInstructionsUpdate, composeLedgerReplay, composeSystem, filterNotes, formatNote, useKinds, formatRow, keyMoment, ledgerFromTranscript, type Note, type RawNote, type RowInput } from '../plugin/hooks/core'
+import { KINDS, NO_WAKE_KINDS, KIND_HINTS, logLines, useCommandAliases, projectKey, composeActivity, composeInstructionsUpdate, composeLedgerReplay, composeReviewerHandoff, composeSystem, filterNotes, formatNote, useKinds, formatRow, keyMoment, ledgerFromTranscript, type Note, type RawNote, type RowInput } from '../plugin/hooks/core'
 
 const raw = (over: Partial<RawNote> = {}): RawNote => ({
   kind: 'unsupported_claim',
@@ -243,6 +243,25 @@ describe('composeInstructionsUpdate', () => {
     const a = composeActivity({ fromStep: 1, toStep: 1, mainRunning: false, catchUp: null, ledgerReplay: 'LEDGER', instructionsUpdate: 'UPDATE', replies: [], feedback: ['- FEEDBACK'], rows: [], final: null })
     expect(a.indexOf('LEDGER')).toBeLessThan(a.indexOf('UPDATE'))
     expect(a.indexOf('UPDATE')).toBeLessThan(a.indexOf('FEEDBACK'))
+  })
+})
+
+describe('composeReviewerHandoff', () => {
+  test('rebuilds the current review context without issuing completed note or final actions again', () => {
+    const text = composeReviewerHandoff({ previousThreadId: 'old-parent', transcriptPath: '/main.jsonl', stateDir: '/state',
+      ledger: [{ id: 'u7', at: '2026-11-29', step: 7, source: 'user', text: 'Check both seeds.' }], maxChars: 120_000,
+      notes: [note({ id: 'c1', by: 'codex', claim: 'Still open.' }),
+        note({ id: 'c2', by: 'codex', status: 'rebutted', reply: { verdict: 'rebut', reason: 'seed was checked' } }),
+        note({ id: 'c3', status: 'fixed', reply: { verdict: 'fixed', reason: 'reran both tests' } }),
+        note({ id: 'c4', status: 'resolved', claim: 'Already resolved.' })],
+      charter: [{ id: 'g1', scope: 'global', at: '2026-11-29', text: 'Read relevant transcripts.' }],
+      goal: { condition: 'both seeds pass', at: '', wakes: 0, idleWakes: 0, status: 'active' } })
+    for (const item of ['old-parent', '/main.jsonl', '/state/notes.json', 'Check both seeds.', 'Still open.', 'seed was checked',
+      'reran both tests', 'Read relevant transcripts.', 'both seeds pass', 'not new note events', 'Do not repeat completed final reviews']) {
+      expect(text).toContain(item)
+    }
+    expect(text).not.toContain('Already resolved.')
+    expect(text).not.toContain('## FINAL · final_id')
   })
 })
 

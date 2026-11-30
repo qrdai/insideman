@@ -78,11 +78,33 @@ def web_search():
     return "live" if os.environ.get("INSIDEMAN_WEB_SEARCH") == "1" else "disabled"
 
 
+def requested_parallel_review(sess_dir):
+    """A session-local /insideman parallel choice, if any."""
+    try:
+        with open(os.path.join(state_dir(sess_dir), "parallel.json"), encoding="utf-8") as f:
+            enabled = json.load(f).get("enabled")
+        return enabled if isinstance(enabled, bool) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def thread_record(sess_dir):
+    """The designated parent thread, or an empty record when none can be read."""
+    try:
+        with open(os.path.join(state_dir(sess_dir), "thread.json"), encoding="utf-8") as f:
+            record = json.load(f)
+        tid = record.get("threadId")
+        return record if isinstance(tid, str) and tid else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def parallel_review(sess_dir=None):
-    """The requested mode for a fresh thread, or the saved mode of its parent thread on resume/attach.
+    """The effective mode for the designated parent, or the requested default for a fresh thread.
 
     Codex 0.172 keeps the subagent tool set from the original thread on resume. Bind launch settings to the
-    recorded mode as well; records from before parallel review are serial, and unreadable records fail closed.
+    recorded mode for resume/attach; records from before parallel review are serial. The resident bridge creates
+    a new parent (instead of resuming it) to apply a different requested mode.
     """
     if sess_dir is not None:
         try:
@@ -91,10 +113,24 @@ def parallel_review(sess_dir=None):
             thread_id = record.get("threadId")
             return bool(isinstance(thread_id, str) and thread_id and record.get("parallelReview") is True)
         except FileNotFoundError:
-            pass  # the first thread picks its mode from the user's setting
+            chosen = requested_parallel_review(sess_dir)
+            if chosen is not None:
+                return chosen
         except (OSError, ValueError, AttributeError):
             return False
     return os.environ.get("INSIDEMAN_CODEX_PARALLEL_REVIEW") == "1"
+
+
+def target_parallel_review(sess_dir):
+    chosen = requested_parallel_review(sess_dir)
+    return parallel_review(sess_dir) if chosen is None else chosen
+
+
+def check_attach(sess_dir):
+    if thread_record(sess_dir).get("handoffPending") or target_parallel_review(sess_dir) != parallel_review(sess_dir):
+        print("The Codex insideman is changing modes. Wait for its handoff to finish, then attach again.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def env():
@@ -120,38 +156,41 @@ def user_mcp_servers():
     return [name for name in servers if isinstance(name, str) and name != "notes"]
 
 
-def notes_server(sess_dir, main_cwd, profile_json):
+def notes_server(sess_dir, main_cwd, profile_json, parallel=None):
     args = [os.path.join(HERE, "notes_mcp.py"), sess_dir, main_cwd, profile_json or "", "codex"]
-    if parallel_review(sess_dir):
+    parallel = parallel_review(sess_dir) if parallel is None else parallel
+    if parallel:
         args.append("parent-only")
     return {"command": "python3", "enabled": True,
             "args": args,
             "default_tools_approval_mode": "approve"}
 
 
-def thread_config(sess_dir, main_cwd, profile_json):
+def thread_config(sess_dir, main_cwd, profile_json, parallel=None):
+    parallel = parallel_review(sess_dir) if parallel is None else parallel
     servers = {name: {"enabled": False} for name in user_mcp_servers()}
-    servers["notes"] = notes_server(sess_dir, main_cwd, profile_json)
+    servers["notes"] = notes_server(sess_dir, main_cwd, profile_json, parallel)
     return {
         "model_reasoning_effort": effort(),
         "web_search": web_search(),
         "notify": [],
         "features": {f: False for f in FEATURES_OFF},
-        "agents": {"enabled": parallel_review(sess_dir)},
+        "agents": {"enabled": parallel},
         "mcp_servers": servers,
         "sandbox_workspace_write": {"writable_roots": [tmp_root()], "exclude_slash_tmp": True,
                                     "exclude_tmpdir_env_var": True, "network_access": False},
     }
 
 
-def thread_params(sess_dir, main_cwd, profile_json):
+def thread_params(sess_dir, main_cwd, profile_json, parallel=None):
     """The thread/start and thread/resume parameters (thread/start adds the developer instructions)."""
     return {"cwd": work_dir(sess_dir), "model": model(), "sandbox": "workspace-write", "approvalPolicy": "never",
-            "config": thread_config(sess_dir, main_cwd, profile_json)}
+            "config": thread_config(sess_dir, main_cwd, profile_json, parallel)}
 
 
-def app_server_argv(sess_dir=None):
-    argv = [codex_bin(), "app-server", "--listen", "stdio://", "-c", f"agents.enabled={_toml(parallel_review(sess_dir))}"]
+def app_server_argv(sess_dir=None, parallel=None):
+    parallel = parallel_review(sess_dir) if parallel is None else parallel
+    argv = [codex_bin(), "app-server", "--listen", "stdio://", "-c", f"agents.enabled={_toml(parallel)}"]
     for f in FEATURES_OFF:
         argv += ["--disable", f]
     return argv
@@ -193,6 +232,8 @@ def attach_argv(sess_dir, main_cwd, profile_json, thread_id, prompt):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "check-attach":
+        return check_attach(sys.argv[2])  # preflight before insideman-attach pauses the resident reviewer
     if len(sys.argv) < 4 or sys.argv[1] != "attach":
         print(__doc__, file=sys.stderr)
         return 64
@@ -200,9 +241,12 @@ def main():
     profile_json = sys.argv[4] if len(sys.argv) > 4 else ""
     try:
         with open(os.path.join(state_dir(sess_dir), "thread.json"), encoding="utf-8") as f:
-            thread_id = json.load(f)["threadId"]
+            record = json.load(f)
+            thread_id = record["threadId"]
     except (OSError, ValueError, KeyError):
         print("This Codex insideman has no thread yet: it starts with the main session's next activity.", file=sys.stderr)
+        return 1
+    if check_attach(sess_dir):  # repeat after the attach has obtained the bridge lock
         return 1
     try:
         with open(os.path.join(HERE, "..", "prompts", "io-attach.md"), encoding="utf-8") as f:

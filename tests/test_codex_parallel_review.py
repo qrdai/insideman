@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 BIN = Path(__file__).resolve().parents[1] / 'plugin' / 'bin'
 sys.path.insert(0, str(BIN))
@@ -108,6 +108,142 @@ class ParallelConfigTest(unittest.TestCase):
                 self.assertIn(cc.PARALLEL_REVIEW_GUIDANCE, text)
                 self.assertTrue(text.startswith('Current review evidence'))
                 self.assertTrue((sent / 'activity.json').exists())
+
+
+class ModeSwitchTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.session = self.temp.name
+        self.state = Path(cc.state_dir(self.session))
+        self.inbox = self.state / 'inbox'
+        self.sent = self.inbox / 'sent'
+        self.sent.mkdir(parents=True)
+        (self.state / 'system.md').write_text('Review verified evidence.')
+        self.request = self.state / 'parallel.json'
+        self.record = self.state / 'thread.json'
+        env = patch.dict(os.environ, {'INSIDEMAN_CODEX_PARALLEL_REVIEW': '0'})
+        env.start()
+        self.addCleanup(env.stop)
+        servers = patch.object(cc, 'user_mcp_servers', return_value=[])
+        servers.start()
+        self.addCleanup(servers.stop)
+
+    def write_record(self, **record):
+        self.record.write_text(json.dumps(record))
+
+    def choose(self, enabled):
+        self.request.write_text(json.dumps({'enabled': enabled}))
+
+    def make_cop(self):
+        return bridge.CodexInsideman(self.session, str(self.state), '/project', -1, str(self.sent), str(self.inbox))
+
+    def handshake(self, cop, result=None, **kwargs):
+        cop.parallel_review = cc.target_parallel_review(self.session)  # as start() sets the app-server settings
+        cop.proc = Mock()
+        def answer(method, params, timeout=60):
+            if method == 'thread/start':
+                self.assertEqual(params['config']['agents']['enabled'], cop.parallel_review)
+                self.assertEqual('parent-only' in params['config']['mcp_servers']['notes']['args'], cop.parallel_review)
+                if kwargs.get('superseded'):
+                    self.choose(not cop.parallel_review)
+                return result or {'result': {'thread': {'id': 'replacement'}}}
+            return {'result': {}}
+        with patch.object(cop, 'call', side_effect=answer) as call, patch.object(cop, 'write'), patch.object(bridge, 'emit') as emit:
+            cop.handshake(cop.proc)
+        return [args.args[0] for args in call.call_args_list], emit
+
+    def test_mode_before_first_turn_and_pending_request_do_not_change_attach_authority(self):
+        self.choose(True)
+        self.assertTrue(cc.parallel_review(self.session))
+        self.assertTrue(cc.target_parallel_review(self.session))
+        self.write_record(threadId='old', parallelReview=False)
+        self.assertFalse(cc.parallel_review(self.session))
+        self.assertTrue(cc.target_parallel_review(self.session))
+        self.assertTrue(self.make_cop().switch_pending())
+        self.assertIn('agents.enabled=false', cc.attach_argv(self.session, '/project', '', 'old', ''))
+        with patch('sys.stderr'):
+            self.assertEqual(cc.check_attach(self.session), 1)
+        self.choose(False)
+        self.assertFalse(self.make_cop().switch_pending())
+        self.assertEqual(cc.check_attach(self.session), 0)
+
+    def test_changed_mode_starts_new_thread_and_same_mode_resumes(self):
+        self.write_record(threadId='old', parallelReview=False)
+        self.choose(True)
+        cop = self.make_cop()
+        methods, emit = self.handshake(cop)
+        self.assertIn('thread/start', methods)
+        self.assertNotIn('thread/resume', methods)
+        record = json.loads(self.record.read_text())
+        self.assertEqual(record['threadId'], 'replacement')
+        self.assertTrue(record['parallelReview'])
+        self.assertTrue(record['handoffPending'])
+        self.assertEqual(record['previousThreadId'], 'old')
+        ready = emit.call_args.kwargs
+        self.assertEqual(ready['handoff'], 'old')
+        self.assertEqual(ready['handoffToken'], cop.handoff_token)
+        self.assertTrue(cop.awaiting_handoff)
+        self.assertFalse(cop.switch_pending())
+
+        resumed = self.make_cop()
+        methods, emit = self.handshake(resumed)
+        self.assertIn('thread/resume', methods)
+        self.assertNotIn('thread/start', methods)
+        self.assertTrue(resumed.awaiting_handoff)
+        self.assertEqual(emit.call_args.kwargs['handoff'], 'old')
+        self.assertNotEqual(resumed.handoff_token, cop.handoff_token)
+
+    def test_fast_second_switch_preserves_original_context_reference(self):
+        self.write_record(threadId='empty-replacement', parallelReview=True, previousThreadId='original', handoffPending=True)
+        self.choose(False)
+        cop = self.make_cop()
+        self.handshake(cop)
+        record = json.loads(self.record.read_text())
+        self.assertEqual(record['previousThreadId'], 'original')
+        self.assertFalse(record['parallelReview'])
+
+    def test_failed_and_superseded_start_leave_old_record_authoritative(self):
+        self.write_record(threadId='old', parallelReview=False)
+        self.choose(True)
+        cop = self.make_cop()
+        self.handshake(cop, {'error': {'message': 'temporary failure'}})
+        self.assertEqual(json.loads(self.record.read_text())['threadId'], 'old')
+        self.assertFalse(cop.ready)
+        cop = self.make_cop()
+        self.handshake(cop, superseded=True)
+        self.assertEqual(json.loads(self.record.read_text())['threadId'], 'old')
+        self.assertFalse(cop.ready)
+        cop.proc.terminate.assert_called_once()
+
+    def test_handoff_final_already_in_legacy_or_new_queue_is_not_replayed(self):
+        msg = {'text': 'context', 'finalId': 'F1', 'finalText': 'FINAL F1'}
+        self.assertEqual(bridge.handoff_text(msg, []), 'context\n\nFINAL F1')
+        for queued in [{'type': 'activity', 'finalId': 'F1'}, {'type': 'activity', 'text': '## FINAL · final_id F1\nreply'}]:
+            self.assertEqual(bridge.handoff_text(msg, [('queued', queued)]), 'context')
+        self.assertEqual(bridge.handoff_text(msg, [('queued', {'type': 'activity', 'text': '## FINAL · final_id F10\nreply'})]), 'context\n\nFINAL F1')
+
+    def test_handoff_requires_durable_success_and_refreshes_failed_snapshot(self):
+        self.write_record(threadId='replacement', parallelReview=True, previousThreadId='old', handoffPending=True)
+        self.choose(True)
+        cop = self.make_cop()
+        cop.thread_id = 'replacement'
+        cop.ready = True
+        cop.handoff_token = 'token'
+        for failed, storage_error in [(True, False), (False, True), (False, False)]:
+            with self.subTest(failed=failed, storage_error=storage_error):
+                path = self.sent / 'handoff-token.json'
+                path.write_text('{}')
+                cop.sent = [(str(path), 'turn')]
+                cop.unprocessed = ['turn']
+                cop.failed_turns = {'turn'} if failed else set()
+                with patch.object(bridge, 'emit'), patch.object(cop, 'write_thread_record', wraps=cop.write_thread_record) as write:
+                    if storage_error:
+                        write.side_effect = OSError('disk unavailable')
+                    cop.confirm('turn')
+                self.assertFalse(path.exists())  # a retry requests fresh notes and FINAL state, not its old snapshot
+                self.assertEqual(cop.awaiting_handoff, failed or storage_error)
+                self.assertEqual(bool(json.loads(self.record.read_text()).get('handoffPending')), failed or storage_error)
 
 
 class ParentRoutingTest(unittest.TestCase):

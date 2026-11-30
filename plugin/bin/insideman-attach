@@ -68,6 +68,7 @@ PY
 if [ "$backend" = codex ]; then
   state=$dir/state/codex
   [ -f "$state/thread.json" ] || { echo "This session's Codex insideman has no thread yet (/insideman use codex, then it starts with the next activity)."; exit 1; }
+  python3 "$here/codex_insideman.py" check-attach "$dir"
   insideman_id=codex  # its bridge runs as: bridge.py <dir> codex ...
 elif [ "$backend" != claude ]; then
   echo "unknown insideman $backend (claude or codex)"; exit 2

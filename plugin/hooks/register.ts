@@ -18,6 +18,7 @@ import {
   logLines,
   composeActivity,
   composeInstructionsUpdate,
+  composeReviewerHandoff,
   composeLedgerReplay,
   composeSystem,
   filterNotes,
@@ -665,7 +666,7 @@ async function bind($: $T): Promise<Sess> {
   // messages left in an inbox (a reload, a crash): a bridge picks them up now, not at the next activity
   for (const cop of activeCops(sess)) {
     const waiting = (await $.fs.list(`${copDir(sess, cop)}/inbox`).catch(() => [])).some(f => f.name.endsWith('.json'))
-    if (waiting && !S.disabled) await ensureBridge($, sess, cop)
+    if ((waiting || (cop === 'codex' && (await codexParallelState($, sess)).pending)) && !S.disabled) await ensureBridge($, sess, cop)
   }
   updateStatus($)
   return sess
@@ -940,7 +941,10 @@ async function writeSystemCodex($: $T, s: Sess): Promise<void> {
 async function refreshSystem($: $T, s: Sess): Promise<void> {
   const changed = await writeSystem($, s, false)
   if (changed && claudeOn(s) && s.bridges.claude?.alive) await sendToBridge($, s, 'claude', { type: 'restart' })
-  if (codexOn(s) && S.cur === s) scheduleFlush($, true)
+  if (codexOn(s)) {
+    await writeSystemCodex($, s) // also ready for a new thread if a parallel-mode handoff is waiting
+    if (S.cur === s) scheduleFlush($, true)
+  }
 }
 
 // ---------------------------------------------------------------- the bridges
@@ -1036,13 +1040,14 @@ async function readBridge($: $T, s: Sess, cop: Cop, bridge: Bridge, stream: Asyn
   log($, `${cop} bridge for ${s.id} ended${errText ? `: ${clip(errText, 300)}` : ''}`)
   // Messages still in the inbox would wait for the next activity: start a new bridge for them soon
   const waiting = (await $.fs.list(`${copDir(s, cop)}/inbox`).catch(() => [])).some(f => f.name.endsWith('.json'))
+    || (cop === 'codex' && (await codexParallelState($, s)).pending)
   if (waiting && S.cur === s && S.active && !S.disabled && S.crashes[cop] < BRIDGE_CRASHES && activeCops(s).includes(cop)) {
     $.clock.after(5000, () => enqueue(() => (S.cur === s && activeCops(s).includes(cop) ? ensureBridge($, s, cop) : undefined)))
   }
 }
 
 type BridgeEvent =
-  | { event: 'ready'; session_id?: string; new?: boolean; fallback?: boolean }
+  | { event: 'ready'; session_id?: string; new?: boolean; fallback?: boolean; handoff?: string; handoffToken?: string }
   | { event: 'tool'; name: string; input: Record<string, unknown> }
   | { event: 'turn_end'; cost?: number; is_error?: boolean; subtype?: string }
   | { event: 'compacted' }
@@ -1073,7 +1078,24 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
           m.startKey = m.fileKey // the new thread read state/codex/system.md as last written
           m.sentKey = ''
         }
-        if (ev.fallback) {
+        if (ev.handoff && ev.handoffToken && /^[a-f0-9]{32}$/.test(ev.handoffToken)) {
+          // Old-parent tool events are handled on this same chain before ready. The bridge waits for this snapshot
+          // and its completed turn, so none of the queued activity can get ahead of the replacement's context.
+          const { key, charter } = await codexKey($, s)
+          const text = composeReviewerHandoff({ previousThreadId: ev.handoff, transcriptPath: s.meta.transcriptPath,
+            stateDir: stateOf(s), ledger: s.ledger, maxChars: LEDGER_MAX_CHARS, notes: s.notes, charter, goal: s.goal })
+          const fo = S.cur === s && S.finalOpen?.waiting.has('codex') ? S.finalOpen : null
+          const finalText = fo ? composeActivity({ fromStep: S.step, toStep: S.step, mainRunning: S.mainRunning,
+            catchUp: null, replies: [], feedback: [], rows: [], final: { id: fo.id, answer: fo.answer,
+              goal: fo.judge === 'codex' || (fo.judge === null && finalJudge(s, [...fo.waiting]) === 'codex') ? s.goal : null,
+              background: S.background } }) : undefined
+          await writeJson($, `${copDir(s, cop)}/inbox/handoff-${ev.handoffToken}.json`, { type: 'handoff',
+            threadId: m.threadId, handoffToken: ev.handoffToken, text, ...(fo ? { finalId: fo.id, finalText } : {}) })
+          m.ledgerInConversation = true
+          m.sentKey = key
+          m.catchUp = m.missed = false
+          if (S.cur === s) scheduleFlush($, true)
+        } else if (ev.fallback) {
           // its old thread could not be resumed: a new one, which has seen nothing
           delete m.ledgerInConversation // the ledger is owed as at a start
           m.catchUp = true
@@ -1341,7 +1363,7 @@ async function flushWith($: $T, sess: Sess, replies: string[], final: FinalSpec 
     S.feedback[o.cop] = []
   }
   startSending()
-  for (const o of out) await sendToBridge($, sess, o.cop, { type: 'activity', text: o.text })
+  for (const o of out) await sendToBridge($, sess, o.cop, { type: 'activity', text: o.text, ...(o.need.gotFinal && final ? { finalId: final.id } : {}) })
   await saveMeta($, sess)
   return final ? out.filter(o => o.need.gotFinal).map(o => o.cop) : out.map(o => o.cop)
 }
@@ -1829,6 +1851,19 @@ function noteLine(n: Note, withAuthor = false): string {
   return `${n.id} [${n.status}]${withAuthor ? ` ${LABEL[byOf(n)]}` : ''} ${n.severity} · ${n.kind} · ${short(n.claim, 160)}${reply}`
 }
 
+/** The explicit session choice wins over the initial environment. An existing thread's mode is its effective mode. */
+async function codexParallelState($: $T, sess: Sess) {
+  const dir = copDir(sess, 'codex')
+  const saved = await readJson<{ threadId?: string; parallelReview?: boolean; handoffPending?: boolean } | null>($, `${dir}/thread.json`, null)
+  const request = await readJson<{ enabled?: boolean } | null>($, `${dir}/parallel.json`, null)
+  const chosen = typeof request?.enabled === 'boolean' ? request.enabled : undefined
+  const existing = await $.fs.exists(`${dir}/thread.json`)
+  const effective = existing ? typeof saved?.threadId === 'string' && !!saved.threadId && saved.parallelReview === true : chosen ?? S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW === '1'
+  const target = chosen ?? effective
+  const handoff = saved?.handoffPending === true
+  return { existing, effective, target, handoff, pending: existing && (target !== effective || handoff) }
+}
+
 async function statusText($: $T, sess: Sess): Promise<string> {
   const m = sess.meta
   const state = (cop: Cop) =>
@@ -1842,12 +1877,8 @@ async function statusText($: $T, sess: Sess): Promise<string> {
     lines.push(`Claude insideman ${m.insidemanId} · ${state('claude')} · ${modelOf(sess, 'claude').model}, effort ${modelOf(sess, 'claude').effort} · ${m.rounds} rounds · about $${m.costUsd.toFixed(2)} (list-price equivalent on a subscription)`)
   if (cops.includes('codex')) {
     const c = lane(sess, 'codex') as CodexMeta
-    const file = `${copDir(sess, 'codex')}/thread.json`
-    const saved = await readJson<{ threadId?: string; parallelReview?: boolean } | null>($, file, null)
-    const requested = S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW === '1'
-    const existing = await $.fs.exists(file)
-    const parallel = existing ? typeof saved?.threadId === 'string' && !!saved.threadId && saved.parallelReview === true : requested
-    const mode = `${parallel ? 'on' : 'off'}${existing && parallel !== requested ? ' (existing reviewer; setting changes require a new session)' : ''}`
+    const parallel = await codexParallelState($, sess)
+    const mode = `${parallel.effective ? 'on' : 'off'}${parallel.target !== parallel.effective ? ` (switching to ${parallel.target ? 'on' : 'off'})` : parallel.handoff ? ' (handoff in progress)' : ''}`
     lines.push(`Codex insideman ${c.threadId || '(no thread yet)'} · ${state('codex')} · ${modelOf(sess, 'codex').model}, effort ${modelOf(sess, 'codex').effort} · parallel review ${mode} · ${c.rounds} rounds`)
   } else if (selected(sess).includes('codex')) {
     lines.push('Codex insideman: no working sandbox (bwrap, socat), so it cannot run. See install.sh')
@@ -1892,6 +1923,7 @@ async function runCommand($: $T, args: string): Promise<string> {
     S.disabled = false
     S.crashes = { claude: 0, codex: 0 }
     sess.blocked = { claude: false, codex: false }
+    if (codexOn(sess) && (await codexParallelState($, sess)).pending) await ensureBridge($, sess, 'codex')
     updateStatus($)
     return 'insideman resumed: watching again from now on.'
   }
@@ -1932,6 +1964,8 @@ async function runCommand($: $T, args: string): Promise<string> {
   }
   const mm = a.match(/^model(?:\s+([\s\S]*))?$/)
   if (mm) return modelCommand($, sess, (mm[1] ?? '').trim().split(/\s+/).filter(Boolean))
+  const parallel = a.match(/^parallel(?:\s+([\s\S]*))?$/)
+  if (parallel) return parallelCommand($, sess, (parallel[1] ?? '').trim())
   const use = a.match(/^use\s+(claude|codex|both)$/)
   if (use) {
     const want: Cop[] = use[1] === 'both' ? ['claude', 'codex'] : [use[1] as Cop]
@@ -1958,6 +1992,7 @@ async function runCommand($: $T, args: string): Promise<string> {
     }
     await saveMeta($, sess)
     await refreshSystem($, sess) // the Claude insideman's prompt says whether a Codex insideman runs beside it
+    if (codexOn(sess) && !S.disabled && (await codexParallelState($, sess)).pending) await ensureBridge($, sess, 'codex')
     scheduleFlush($, true) // an insideman switched on starts now, not with the next activity
     updateStatus($)
     const codexNote = want.includes('codex') ? ` (Codex: ${modelOf(sess, 'codex').model}, effort ${modelOf(sess, 'codex').effort})` : ''
@@ -1968,6 +2003,7 @@ async function runCommand($: $T, args: string): Promise<string> {
     if (!activeCops(sess).includes(cop)) return `This session does not use the ${LABEL[cop]} insideman (/insideman use ${cop} or both).`
     const attached = await attachedPid($, sess, cop)
     if (attached) return `The ${LABEL[cop]} insideman's session is already open in another terminal (process ${attached}).`
+    if (cop === 'codex' && (await codexParallelState($, sess)).pending) return 'The Codex insideman is changing modes. Wait for its handoff to finish, then attach again.'
     const container = (own('INSIDEMAN_CONTAINER', await $.env.get('INSIDEMAN_CONTAINER'))) ?? '' // Claude Code inside a Docker container: its name
     const args = `${sess.id} ${cop}` // named: a terminal elsewhere may default to the other one
     const q = (v: string) => (/^[A-Za-z0-9_./:@%+=-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`) // a path may hold spaces
@@ -2014,6 +2050,52 @@ async function runCommand($: $T, args: string): Promise<string> {
   await refreshSystem($, sess)
   const where = scope === 'global' ? 'every session' : scope === 'project' ? 'every session in this project' : 'this session'
   return `Kept ${entry.id} (${where}); the insideman checks against it from now on:\n${entry.text}`
+}
+
+/** Another live Claude window must change the settings of the reviewer it currently drives. */
+async function otherBridgeOwner($: $T, sess: Sess, cop: Cop): Promise<string | null> {
+  const lockFile = `${copDir(sess, cop)}/bridge.lock`
+  const holder = String(await $.fs.read(lockFile).catch(() => '')).trim()
+  if (!/^\d+$/.test(holder) || holder === S.ownerPid) return null
+  const held = await $.process.run([S.python, '-c', 'import fcntl, sys; fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)', lockFile]).catch(() => ({ exitCode: 1 }))
+  if (held.exitCode === 0) return null
+  const alive = await cleanSh($, `kill -0 ${holder} 2>/dev/null`).catch(() => ({ exitCode: 1 }))
+  return alive.exitCode === 0 ? holder : null
+}
+
+async function parallelCommand($: $T, sess: Sess, arg: string): Promise<string> {
+  const usage = 'Usage: /insideman parallel on|off (or /insideman parallel to show the mode)'
+  const before = await codexParallelState($, sess)
+  const name = (enabled: boolean) => enabled ? 'on' : 'off'
+  if (!arg) return `Codex parallel review ${name(before.effective)}${before.target !== before.effective ? ` (switching to ${name(before.target)})` : before.handoff ? ' (handoff in progress)' : ''}.\n${usage}`
+  if (arg !== 'on' && arg !== 'off') return usage
+  const holder = await otherBridgeOwner($, sess, 'codex')
+  if (holder) return `This session's Codex insideman is driven by another Claude Code window (process ${holder}): change it there.`
+  const enabled = arg === 'on'
+  await writeJson($, `${copDir(sess, 'codex')}/parallel.json`, { enabled })
+  const after = await codexParallelState($, sess)
+  const bridgeAlive = !!sess.bridges.codex?.alive
+  const needsBridge = before.pending || after.pending || (bridgeAlive && before.target !== enabled)
+  if (needsBridge) {
+    S.crashes.codex = 0
+    S.settingsAt.codex = Date.now()
+    sess.blocked.codex = false
+    if (codexOn(sess) && !S.disabled) {
+      await writeSystemCodex($, sess)
+      // The choice survives a crash in parallel.json. This control wakes the bridge (also after attach exits)
+      // and allows a repeated request to retry without creating another thread if the requested mode is current.
+      await sendToBridge($, sess, 'codex', { type: 'parallel' })
+      await ensureBridge($, sess, 'codex')
+      scheduleFlush($, true)
+    }
+  }
+  if (!codexOn(sess)) return `Codex parallel review ${arg} for this session. It applies when you use the Codex insideman.`
+  if (S.disabled) return `Codex parallel review ${arg} requested. The insideman is paused; /insideman on resumes it.`
+  if (!after.existing) return `Codex parallel review ${arg} for this session. Its first reviewer uses this mode.`
+  if (!after.pending) return `Codex parallel review ${arg}${before.target !== before.effective && enabled === before.effective ? '. The pending mode change was cancelled' : ' (no change)'}.`
+  if (after.handoff && after.target === after.effective) return `Codex parallel review ${arg}. The new reviewer is receiving its handoff context; no additional replacement was requested.`
+  if (await attachedPid($, sess, 'codex')) return `Codex parallel review ${arg} requested. It changes after you leave the attached reviewer.`
+  return `Codex parallel review ${arg} requested. The reviewer finishes its current turn, then a new reviewer thread takes over this Claude session. Its notes, instructions and queued activity are kept. Check /insideman for the effective mode.`
 }
 
 /**
@@ -2069,13 +2151,8 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
   // another live Claude Code process on this session drives this insideman (its bridge holds the lock): a change here
   // would not reach it, and that process's own record of the session would write over it
   // (the file keeps the last holder's pid after the lock is released: the lock itself is tried, without waiting)
-  const lockFile = `${copDir(sess, cop)}/bridge.lock`
-  const holder = String(await $.fs.read(lockFile).catch(() => '')).trim()
-  if (/^\d+$/.test(holder) && holder !== S.ownerPid) {
-    const held = await $.process.run([S.python, '-c', 'import fcntl, sys; fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)', lockFile]).catch(() => ({ exitCode: 1 })) // 0: free (macOS has no flock(1))
-    const alive = held.exitCode !== 0 ? await cleanSh($, `kill -0 ${holder} 2>/dev/null`).catch(() => ({ exitCode: 1 })) : { exitCode: 1 }
-    if (alive.exitCode === 0) return `This session's ${LABEL[cop]} insideman is driven by another Claude Code window (process ${holder}): change it there.`
-  }
+  const holder = await otherBridgeOwner($, sess, cop)
+  if (holder) return `This session's ${LABEL[cop]} insideman is driven by another Claude Code window (process ${holder}): change it there.`
   const before = modelOf(sess, cop)
   sess.meta.models = { ...(sess.meta.models ?? {}), [cop]: next }
   if (!next.model && !next.effort) delete sess.meta.models[cop]
@@ -2100,7 +2177,7 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
 }
 
 const USAGE =
-  'Usage: /insideman [--global] <words> (straight to the insideman; the main agent does not see it; a standing instruction in it may be kept for this project, or for every session with --global) | status | list | remember [--global|--session] <standing instruction> | forget <id> | goal <condition>|clear | attach [claude|codex] | off | on | use claude|codex|both (which insideman this session uses) | model [claude|codex] [<model>] [<effort>]|default (the model and effort for this session) | claude <words> / codex <words> (which one to talk to)'
+  'Usage: /insideman [--global] <words> (straight to the insideman; the main agent does not see it; a standing instruction in it may be kept for this project, or for every session with --global) | status | list | remember [--global|--session] <standing instruction> | forget <id> | goal <condition>|clear | attach [claude|codex] | off | on | use claude|codex|both (which insideman this session uses) | parallel [on|off] (Codex subagents in this session) | model [claude|codex] [<model>] [<effort>]|default (the model and effort for this session) | claude <words> / codex <words> (which one to talk to)'
 
 /** The main agent's insideman section when a Codex insideman is in use (a profile's own protocol text is left as it is). */
 function protocolWithCodex(protocol: string, withClaude: boolean): string {
@@ -2177,7 +2254,7 @@ export const register: Register = on => {
       const command = {
         name: COMMAND,
         description: 'Talk to your insideman, or manage it: status, standing instructions, goal, attach',
-        argumentHint: '[[--global] <message> | status | list | remember <instruction> | forget <id> | goal <condition> | attach | off | on | help]',
+        argumentHint: '[[--global] <message> | status | list | remember <instruction> | forget <id> | goal <condition> | attach | parallel on|off | off | on | help]',
       }
       // an alias another command holds refuses the whole registration: then /insideman alone
       await $.command
