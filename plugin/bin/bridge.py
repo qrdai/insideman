@@ -336,6 +336,7 @@ class CodexInsideman:
     def __init__(self, sess_dir, state, main_cwd, lock_fd, sent_dir, inbox):
         import codex_insideman  # beside this file
         self.cc = codex_insideman
+        self.parallel_review = self.cc.parallel_review(sess_dir)
         self.sess_dir, self.state, self.main_cwd = sess_dir, state, main_cwd
         self.lock_fd, self.sent_dir, self.inbox = lock_fd, sent_dir, inbox
         prof = os.environ.get("INSIDEMAN_PROFILE") or ""
@@ -381,7 +382,7 @@ class CodexInsideman:
             self.gen += 1  # a send under way for the previous process records nothing
             self.requeue_locked()  # what it took and did not see through goes back to the inbox now
         try:
-            proc = subprocess.Popen(self.cc.app_server_argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            proc = subprocess.Popen(self.cc.app_server_argv(self.sess_dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, bufsize=1, cwd=work, env=self.cc.env(),
                                     pass_fds=[self.lock_fd])
         except OSError as e:  # no codex binary, say: a failed start, tried again later like any other
@@ -449,7 +450,7 @@ class CodexInsideman:
         try:
             with open(self.thread_file(), encoding="utf-8") as f:
                 tid = json.load(f).get("threadId")
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             tid = None
         fallback = False
         if tid:
@@ -474,13 +475,13 @@ class CodexInsideman:
                 return self.give_up(proc, f"thread/start failed: {json.dumps(r.get('error'))[:300]}")
             tmp = self.thread_file() + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"threadId": tid, "at": time.time()}, f)
+                json.dump({"threadId": tid, "at": time.time(), "parallelReview": self.parallel_review}, f)
             os.replace(tmp, self.thread_file())
         if proc is not self.proc:
             return
         self.thread_id = tid
         self.ready = True
-        emit("ready", session_id=tid, new=new, fallback=fallback)
+        emit("ready", session_id=tid, new=new, fallback=fallback, parallel_review=self.parallel_review)
 
     def give_up(self, proc, text):
         emit("log", text="codex: " + text)
@@ -491,7 +492,6 @@ class CodexInsideman:
 
     def read_stdout(self, proc):
         for line in proc.stdout:
-            self.last_output = time.time()
             try:
                 m = json.loads(line)
             except ValueError:
@@ -500,6 +500,7 @@ class CodexInsideman:
                 with self.state_lock:
                     waiting = self.calls.get(m["id"])
                     if waiting:
+                        self.last_output = time.time()
                         waiting[1] = m
                 if waiting:
                     waiting[0].set()
@@ -540,8 +541,9 @@ class CodexInsideman:
         return was_ready
 
     def notification(self, method, p):
-        if self.thread_id and p.get("threadId") not in (None, self.thread_id):
-            return  # another thread's (a sub-agent's): not this insideman's turns or notes
+        if not self.thread_id or p.get("threadId") != self.thread_id:
+            return  # without the designated parent thread's identity, nothing counts as its activity or actions
+        self.last_output = time.time()
         if method == "turn/started":
             tid = (p.get("turn") or {}).get("id")
             with self.state_lock:
@@ -566,15 +568,18 @@ class CodexInsideman:
             item = p.get("item") or {}
             kind = item.get("type")
             if (kind == "mcpToolCall" and item.get("server") == "notes" and item.get("status") == "completed"
-                    and not item.get("error")):  # a refused call (a remember_instruction without its permit) is no event
+                    and not item.get("error") and not (item.get("result") or {}).get("isError")):
+                # A refused call (a remember_instruction without its permit) is no event.
                 args = item.get("arguments")
                 if isinstance(args, str):
                     try:
                         args = json.loads(args)
                     except ValueError:
                         args = {}
-                if item.get("tool") in NOTE_TOOLS.values():
-                    emit("tool", name=item.get("tool"), input=args if isinstance(args, dict) else {})
+                name = item.get("tool")
+                args = args if isinstance(args, dict) else {}
+                if name in NOTE_TOOLS.values():
+                    emit("tool", name=name, input=args)
             elif kind == "contextCompaction":
                 emit("compacted")
         elif method == "thread/tokenUsage/updated":
@@ -628,6 +633,10 @@ class CodexInsideman:
             return False
         gen = self.gen
         write_at = time.time()  # before the write: a turn that takes it can only end after this
+        if self.parallel_review:
+            # Repeat the thread's mode guidance after resume/compaction without replacing the parent thread or
+            # relying on its original developerInstructions.
+            text = f"{text}\n\n(From the insideman mod, not the user.)\n{self.cc.PARALLEL_REVIEW_GUIDANCE}"
         inp = [{"type": "text", "text": text}]
         answer = None
         into = self.turn_id

@@ -82,7 +82,7 @@ Evidence: step 41, Bash `pytest -q`: "2 failed, 118 passed"; no test command aft
 **Requirements:** Claude Code `2.1.330+` and Python `3.11+`. For the default Codex backend, the `codex` CLI on `PATH` and logged in (`codex login`), plus `bubblewrap` and `socat` on Linux (installed automatically where possible). Without Codex, set `INSIDEMAN_BACKENDS=claude`.
 
 ```bash
-git clone https://github.com/CFC87/insideman ~/insideman && ~/insideman/install.sh
+git clone https://github.com/qrdai/insideman ~/insideman && ~/insideman/install.sh
 ```
 
 Start a new interactive Claude Code session and type `/insideman` (or `/myman`) to check status.
@@ -111,6 +111,7 @@ You can talk to your insideman privately at any time—its replies are shown onl
 ## Backends, cadence & safety
 
 - **Cross-model by default:** New sessions start with Codex (`INSIDEMAN_BACKENDS=codex`), or you can run `claude`, or `both` in parallel (shared note ids `c1, c2, …` with cross-reviewer deduplication).
+- **Optional parallel Codex review:** With `INSIDEMAN_CODEX_PARALLEL_REVIEW=1`, the Codex reviewer can delegate independent evidence checks to its own subagents and report the findings itself. Only the parent reviewer can send notes or respond to rebuttals, and every subagent inherits the reviewer's sandbox and approval policy. Delegation can consume more model tokens and may lengthen a review; it is off unless you opt in.
 - **Review cadence:** Default `stream` mode flushes key moments (user prompts, claims of done/passing, test runs, test edits, destructive commands, compactions, note replies) within 1.5 s and batches everything else (up to 30 s). Switch to `turn` or `agent-end` for fewer turns, or set `INSIDEMAN_SYNC_BACKLOG` (`1`, `3`, `5`, `strict`) to wait for reviews and hold stops synchronously.
 - **Sandboxed & injection-resistant:** Interactive sessions only (`INSIDEMAN_CHILD=1` prevents recursion). The insideman runs with a whitelisted environment, no GPU, no `WebFetch`, no web search unless `INSIDEMAN_WEB_SEARCH=1` (and no shell network for Codex), and can write only inside its own `work/` folder. Saving a standing instruction via `remember_instruction` requires a one-time permit injected only into your `/insideman` message (stored as SHA-256), must match your entire message verbatim, and cannot exceed your command's scope.
 - **No credentials, your own authentication:** The Claude insideman may not read credential locations (`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.netrc`, `.env` files and more; its Bash is held back from the home-folder ones and the project's own `.env` only); the Codex sandbox cannot deny reads, so the Codex insideman can read them. Both authenticate only from your user settings and your organization's managed settings, and take `INSIDEMAN_*` settings only from you: a project's, a local file's or the command line's settings cannot point them (or what only they send: your `/insideman` messages, the charter, the goal) at another endpoint. These controls guard against what the insideman reads, not against the main agent itself; see the [threat model](docs/architecture.md#security--permit-mechanics).
@@ -124,6 +125,7 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 |---|---|---|
 | `INSIDEMAN_BACKENDS` | `codex` | Backends for new sessions: `codex`, `claude`, `claude,codex`, or `both` |
 | `INSIDEMAN_CODEX_MODEL`, `INSIDEMAN_CODEX_EFFORT`, `INSIDEMAN_CODEX_BIN` | `gpt-6.2-sol`, `medium`, `codex` on `PATH` | Codex insideman model, effort, and binary |
+| `INSIDEMAN_CODEX_PARALLEL_REVIEW` | `0` | Set to `1` to allow the Codex insideman to delegate independent review checks to Codex subagents |
 | `INSIDEMAN_MODEL`, `INSIDEMAN_EFFORT` | `claude-opus-5-5`, `medium` | Claude insideman model and effort |
 | `INSIDEMAN_REVIEW_MODE` | `stream` | `stream`, `turn`, or `agent-end` |
 | `INSIDEMAN_REVIEW_INTERVAL` | `1` | Send every N updates/stops in `turn` or `agent-end` mode |
@@ -140,6 +142,8 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 | `INSIDEMAN_OFF` / `INSIDEMAN_FORCE` | unset | Disable insideman (`1`), or force-enable in `claude -p` for testing (`1`) |
 
 </details>
+
+To enable parallel review for a new Claude Code session, use `INSIDEMAN_CODEX_PARALLEL_REVIEW=1 claude`. To enable it for future sessions, add `"INSIDEMAN_CODEX_PARALLEL_REVIEW": "1"` to the `env` object in `~/.claude/settings.json`. Check `/insideman` for `parallel review on` after the reviewer starts. Codex retains its original subagent tool set on resume, so existing reviewers keep their recorded mode (serial for reviewers created before this feature). Changing the mode requires a fresh Claude session. Resuming or attaching to an existing reviewer keeps its history and original mode.
 
 ## Architecture & internals
 

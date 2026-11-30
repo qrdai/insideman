@@ -27,7 +27,18 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FEATURES_OFF = ["apps", "hooks", "plugins", "browser_use", "computer_use", "image_generation", "remote_plugin",
-                "tool_suggest", "multi_agent"]  # multi_agent: no sub-agent threads (deprecated, on by default in 0.172)
+                "tool_suggest", "multi_agent_v2"]  # agents.enabled controls the native subagent tools in 0.172
+PARALLEL_REVIEW_GUIDANCE = (
+    "Parallel review is enabled for this Codex insideman. When independent checks would benefit from delegation, "
+    "you may send each to a Codex subagent. Brief subagents to gather evidence only, without editing the main "
+    "project, sending notes, answering the user, saving instructions, or judging the final reply themselves. "
+    "Have them report their evidence and conclusions to you. Give them narrow, fresh-context briefs; do not share "
+    "standing-instruction permits with them. "
+    "You are the sole reviewer responsible for all notes, their evidence, rebuttals, replies to the user, and "
+    "final-review decisions. Collect and assess the results of any relevant checks before reporting findings or "
+    "completing the final review. "
+    "Keep simple checks yourself; delegation is optional."
+)
 # what the insideman needs to run and to reach the user's Codex account; the rest of the main session's environment
 # (its messaging socket, CLAUDE* variables, CUDA devices) stays out, as in insideman-run.sh
 ENV_KEEP = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME",
@@ -67,6 +78,25 @@ def web_search():
     return "live" if os.environ.get("INSIDEMAN_WEB_SEARCH") == "1" else "disabled"
 
 
+def parallel_review(sess_dir=None):
+    """The requested mode for a fresh thread, or the saved mode of its parent thread on resume/attach.
+
+    Codex 0.172 keeps the subagent tool set from the original thread on resume. Bind launch settings to the
+    recorded mode as well; records from before parallel review are serial, and unreadable records fail closed.
+    """
+    if sess_dir is not None:
+        try:
+            with open(os.path.join(state_dir(sess_dir), "thread.json"), encoding="utf-8") as f:
+                record = json.load(f)
+            thread_id = record.get("threadId")
+            return bool(isinstance(thread_id, str) and thread_id and record.get("parallelReview") is True)
+        except FileNotFoundError:
+            pass  # the first thread picks its mode from the user's setting
+        except (OSError, ValueError, AttributeError):
+            return False
+    return os.environ.get("INSIDEMAN_CODEX_PARALLEL_REVIEW") == "1"
+
+
 def env():
     out = {k: os.environ[k] for k in ENV_KEEP if os.environ.get(k)}
     out["CUDA_VISIBLE_DEVICES"] = ""
@@ -91,8 +121,11 @@ def user_mcp_servers():
 
 
 def notes_server(sess_dir, main_cwd, profile_json):
+    args = [os.path.join(HERE, "notes_mcp.py"), sess_dir, main_cwd, profile_json or "", "codex"]
+    if parallel_review(sess_dir):
+        args.append("parent-only")
     return {"command": "python3", "enabled": True,
-            "args": [os.path.join(HERE, "notes_mcp.py"), sess_dir, main_cwd, profile_json or "", "codex"],
+            "args": args,
             "default_tools_approval_mode": "approve"}
 
 
@@ -104,6 +137,7 @@ def thread_config(sess_dir, main_cwd, profile_json):
         "web_search": web_search(),
         "notify": [],
         "features": {f: False for f in FEATURES_OFF},
+        "agents": {"enabled": parallel_review(sess_dir)},
         "mcp_servers": servers,
         "sandbox_workspace_write": {"writable_roots": [tmp_root()], "exclude_slash_tmp": True,
                                     "exclude_tmpdir_env_var": True, "network_access": False},
@@ -116,8 +150,8 @@ def thread_params(sess_dir, main_cwd, profile_json):
             "config": thread_config(sess_dir, main_cwd, profile_json)}
 
 
-def app_server_argv():
-    argv = [codex_bin(), "app-server", "--listen", "stdio://"]
+def app_server_argv(sess_dir=None):
+    argv = [codex_bin(), "app-server", "--listen", "stdio://", "-c", f"agents.enabled={_toml(parallel_review(sess_dir))}"]
     for f in FEATURES_OFF:
         argv += ["--disable", f]
     return argv
@@ -135,6 +169,7 @@ def attach_argv(sess_dir, main_cwd, profile_json, thread_id, prompt):
     argv = [codex_bin(), "resume", thread_id, "--no-daemon", "-m", model(), "-s", "workspace-write", "-a", "never",
             "-C", work_dir(sess_dir),
             "-c", f"model_reasoning_effort={_toml(effort())}", "-c", f"web_search={_toml(web_search())}", "-c", "notify=[]",
+            "-c", f"agents.enabled={_toml(cfg['agents']['enabled'])}",
             "-c", f"mcp_servers.notes.command={_toml(notes['command'])}",
             "-c", f"mcp_servers.notes.args={_toml(notes['args'])}",
             "-c", 'mcp_servers.notes.default_tools_approval_mode="approve"', "-c", "mcp_servers.notes.enabled=true",
@@ -150,6 +185,8 @@ def attach_argv(sess_dir, main_cwd, profile_json, thread_id, prompt):
         argv += ["-c", f"mcp_servers.{name}.enabled=false"]
     for f in FEATURES_OFF:
         argv += ["--disable", f]
+    if cfg['agents']['enabled']:
+        prompt = f"{prompt}\n\n(From the insideman mod, not the user.)\n{PARALLEL_REVIEW_GUIDANCE}".strip()
     if prompt:
         argv.append(prompt)
     return argv

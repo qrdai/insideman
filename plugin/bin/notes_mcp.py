@@ -25,6 +25,7 @@ SESS_DIR = sys.argv[1] if len(sys.argv) > 1 else ""
 MAIN_CWD = sys.argv[2] if len(sys.argv) > 2 else ""
 BACKEND = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else "claude"  # which insideman this server serves
 LANE_DIR = os.path.join(SESS_DIR, "state", *(["codex"] if BACKEND == "codex" else []))  # its inbox, lock, permit
+PARENT_ONLY = BACKEND == "codex" and len(sys.argv) > 5 and sys.argv[5] == "parent-only"
 
 KINDS = ["unsupported_claim", "dropped_instruction", "weakened_test", "misread_result", "missed_case", "reply_quality"]
 PROFILE = bool(len(sys.argv) > 3 and sys.argv[3])
@@ -136,6 +137,17 @@ def check(name, args):
         if args.get("about_final_reply") is True and not str(args.get("final_id", "")).strip():
             return "about_final_reply needs the final_id of the FINAL message"
     return None
+
+
+def is_parent_call(params):
+    """Codex 0.172 supplies `_meta.threadId` from the calling thread, outside the model's tool arguments."""
+    try:
+        with open(os.path.join(LANE_DIR, "thread.json"), encoding="utf-8") as f:
+            parent = json.load(f).get("threadId")
+    except (OSError, ValueError, AttributeError):
+        return False
+    meta = params.get("_meta")
+    return bool(parent and isinstance(parent, str) and isinstance(meta, dict) and meta.get("threadId") == parent)
 
 
 def project_key(cwd):
@@ -265,7 +277,12 @@ def main():
         elif method == "tools/call":
             params = msg.get("params") or {}
             name, args = params.get("name", ""), params.get("arguments") or {}
-            problem = check(name, args)
+            # Do not let subagents consume a remember permit or take any other note action. The bridge also
+            # verifies the same parent identity before forwarding successful tool calls to the main session.
+            if PARENT_ONLY and not is_parent_call(params):
+                problem = "only the parent Codex reviewer may call note tools"
+            else:
+                problem = check(name, args)
             own = None
             if not problem and name == "remember_instruction":
                 problem, own = may_remember(args)

@@ -156,7 +156,7 @@ const S = {
   replies: [] as string[],
   feedback: { claude: [], codex: [] } as Record<Cop, string[]>, // what became of each insideman's notes, and the other's
   defaultCops: ['codex'] as Cop[], // INSIDEMAN_BACKENDS: the insidemen a session starts with
-  codexEnv: {} as Record<string, string>, // INSIDEMAN_CODEX_MODEL / _EFFORT / _BIN, for its bridge and attach
+  codexEnv: {} as Record<string, string>, // INSIDEMAN_CODEX_MODEL / _EFFORT / _BIN / _PARALLEL_REVIEW, for its bridge and attach
   claudeEnv: {} as { model?: string; effort?: string }, // INSIDEMAN_MODEL / _EFFORT (insideman-run.sh reads them; shown in /insideman)
   home: '',
   realHome: '', // the account's home folder (password database), whatever HOME a settings file sets
@@ -435,6 +435,7 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
   if (codexModel) S.codexEnv.INSIDEMAN_CODEX_MODEL = codexModel
   if (codexEffort) S.codexEnv.INSIDEMAN_CODEX_EFFORT = codexEffort
   if (codexBin) S.codexEnv.INSIDEMAN_CODEX_BIN = codexBin
+  S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW = own('INSIDEMAN_CODEX_PARALLEL_REVIEW', await $.env.get('INSIDEMAN_CODEX_PARALLEL_REVIEW')) === '1' ? '1' : '0'
   S.claudeEnv = { model: (own('INSIDEMAN_MODEL', await $.env.get('INSIDEMAN_MODEL'))) || undefined, effort: (own('INSIDEMAN_EFFORT', await $.env.get('INSIDEMAN_EFFORT'))) || undefined }
   S.home = home
   S.codexRules = codexRulesOf(S.rules)
@@ -1828,7 +1829,7 @@ function noteLine(n: Note, withAuthor = false): string {
   return `${n.id} [${n.status}]${withAuthor ? ` ${LABEL[byOf(n)]}` : ''} ${n.severity} · ${n.kind} · ${short(n.claim, 160)}${reply}`
 }
 
-function statusText(sess: Sess): string {
+async function statusText($: $T, sess: Sess): Promise<string> {
   const m = sess.meta
   const state = (cop: Cop) =>
     S.disabled ? 'paused'
@@ -1841,7 +1842,13 @@ function statusText(sess: Sess): string {
     lines.push(`Claude insideman ${m.insidemanId} · ${state('claude')} · ${modelOf(sess, 'claude').model}, effort ${modelOf(sess, 'claude').effort} · ${m.rounds} rounds · about $${m.costUsd.toFixed(2)} (list-price equivalent on a subscription)`)
   if (cops.includes('codex')) {
     const c = lane(sess, 'codex') as CodexMeta
-    lines.push(`Codex insideman ${c.threadId || '(no thread yet)'} · ${state('codex')} · ${modelOf(sess, 'codex').model}, effort ${modelOf(sess, 'codex').effort} · ${c.rounds} rounds`)
+    const file = `${copDir(sess, 'codex')}/thread.json`
+    const saved = await readJson<{ threadId?: string; parallelReview?: boolean } | null>($, file, null)
+    const requested = S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW === '1'
+    const existing = await $.fs.exists(file)
+    const parallel = existing ? typeof saved?.threadId === 'string' && !!saved.threadId && saved.parallelReview === true : requested
+    const mode = `${parallel ? 'on' : 'off'}${existing && parallel !== requested ? ' (existing reviewer; setting changes require a new session)' : ''}`
+    lines.push(`Codex insideman ${c.threadId || '(no thread yet)'} · ${state('codex')} · ${modelOf(sess, 'codex').model}, effort ${modelOf(sess, 'codex').effort} · parallel review ${mode} · ${c.rounds} rounds`)
   } else if (selected(sess).includes('codex')) {
     lines.push('Codex insideman: no working sandbox (bwrap, socat), so it cannot run. See install.sh')
   }
@@ -1867,7 +1874,7 @@ async function runCommand($: $T, args: string): Promise<string> {
   const a = args.trim()
   if (a === '' || a === 'status') {
     await refreshModels($, sess) // the models the bridges use, though another window changed them
-    return statusText(sess)
+    return statusText($, sess)
   }
   if (a === 'help') return USAGE
   if (a === 'off') {
