@@ -24,8 +24,8 @@ import charter  # noqa: E402 (beside this file)
 SESS_DIR = sys.argv[1] if len(sys.argv) > 1 else ""
 MAIN_CWD = sys.argv[2] if len(sys.argv) > 2 else ""
 BACKEND = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else "claude"  # which insideman this server serves
-LANE_DIR = os.path.join(SESS_DIR, "state", *(["codex"] if BACKEND == "codex" else []))  # its inbox, lock, permit
-PARENT_ONLY = BACKEND == "codex" and len(sys.argv) > 5 and sys.argv[5] == "parent-only"
+LANE_DIR = os.path.join(SESS_DIR, "state", *([BACKEND] if BACKEND != "claude" else []))  # its inbox, lock, permit
+PARENT_ONLY = BACKEND in ("codex", "agy") and len(sys.argv) > 5 and sys.argv[5] == "parent-only"
 
 KINDS = [
     "unsupported_claim",
@@ -151,14 +151,22 @@ def check(name, args):
 
 
 def is_parent_call(params):
-    """Codex 0.172 supplies `_meta.threadId` from the calling thread, outside the model's tool arguments."""
+    """Verify the MCP caller is the designated parent reviewer conversation/thread, outside tool arguments."""
     try:
         with open(os.path.join(LANE_DIR, "thread.json"), encoding="utf-8") as f:
             parent = json.load(f).get("threadId")
     except (OSError, ValueError, AttributeError):
         return False
     meta = params.get("_meta")
-    return bool(parent and isinstance(parent, str) and isinstance(meta, dict) and meta.get("threadId") == parent)
+    if not (parent and isinstance(parent, str) and isinstance(meta, dict)):
+        return False
+    if BACKEND == "agy":
+        return (
+            meta.get("antigravity.google/conversation_id") == parent
+            and meta.get("antigravity.google/root_conversation_id") == parent
+            and not meta.get("antigravity.google/parent_conversation_id")
+        )
+    return meta.get("threadId") == parent
 
 
 def project_key(cwd):
@@ -182,6 +190,27 @@ def charter_path(scope):
 
 
 GRANT = os.path.join(LANE_DIR, "remember-grant.json")
+TOOL_CALLS_DIR = os.path.join(LANE_DIR, "tool-calls")
+_SPOOL_SEQ = 0
+
+
+def spool_tool_call(name, args):
+    """Persist untruncated tool arguments for backends whose stream output truncates parameters (agy 1.5.21: 512 chars)."""
+    global _SPOOL_SEQ
+    if BACKEND != "agy" or not SESS_DIR or os.path.exists(os.path.join(LANE_DIR, "attached")):
+        return
+    _SPOOL_SEQ += 1
+    payload_args = {k: v for k, v in args.items() if k != "permit"} if name == "remember_instruction" else args
+    try:
+        os.makedirs(TOOL_CALLS_DIR, exist_ok=True)
+        fname = f"{int(time.time() * 1000):015d}-{_SPOOL_SEQ:06d}-{os.getpid()}.json"
+        dest = os.path.join(TOOL_CALLS_DIR, fname)
+        tmp = os.path.join(TOOL_CALLS_DIR, f".{fname}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"name": name, "input": payload_args}, f, ensure_ascii=False)
+        os.replace(tmp, dest)
+    except OSError as e:
+        print(f"notes_mcp: could not spool {name}: {e}", file=sys.stderr)
 
 
 SCOPES = ["session", "project", "global"]  # narrowest first
@@ -291,7 +320,7 @@ def main():
             # Do not let subagents consume a remember permit or take any other note action. The bridge also
             # verifies the same parent identity before forwarding successful tool calls to the main session.
             if PARENT_ONLY and not is_parent_call(params):
-                problem = "only the parent Codex reviewer may call note tools"
+                problem = "only the parent insideman session may call this tool; subagents cannot"
             else:
                 problem = check(name, args)
             own = None
@@ -306,6 +335,7 @@ def main():
             if problem:
                 answer(msg_id, {"content": [{"type": "text", "text": f"Not done: {problem}."}], "isError": True})
             else:
+                spool_tool_call(name, args)
                 text = {"send_note": "Sent to the mod; the next activity message says what became of it.",
                         "retract_note": "Retraction sent.", "resolve_note": "Recorded as resolved.",
                         "final_review_done": "Final review recorded.", "reply_to_user": "Shown to the user.",

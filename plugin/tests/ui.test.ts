@@ -10,6 +10,7 @@ type Harness = {
   submittedPrompts: { text: string; context?: readonly string[]; appendCountAtSubmit: number }[]
   dropNextPrompt: { reason: string | null }
   spawnCount: () => number
+  spawnedArgvs: string[][]
   settle: () => Promise<void>
   endSession: () => Promise<void>
 }
@@ -23,6 +24,7 @@ async function bootPlugin(
   const files = new Map<string, string>(Object.entries(seedFiles))
   const submittedPrompts: { text: string; context?: readonly string[]; appendCountAtSubmit: number }[] = []
   const dropNextPrompt: { reason: string | null } = { reason: null }
+  const spawnedArgvs: string[][] = []
   let spawnCount = 0
   const clock = mock.clock(on)
   mock.env(on, { HOME: '/home/test', PATH: '/usr/bin:/bin', ...extraEnv })
@@ -32,6 +34,7 @@ async function bootPlugin(
   on('session.end', async () => ({ sessionId: 'sess-ui-test' }))
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', async (_$, e) => ({ text: e.answer }))
+  on('prompt.compose', async () => ({ sections: [] }))
   on('settings.read', async () => ({ value: {} }))
   on('command.list', async () => ({ value: [] }))
   on('command.register', async (_$, e) => ({ value: { command: e.name } }))
@@ -61,6 +64,10 @@ async function bootPlugin(
     files.set(e.path, e.text)
     return { value: undefined }
   })
+  on('fs.remove', async (_$, e) => {
+    files.delete(e.path)
+    return { value: undefined }
+  })
   on('fs.read', async (_$, e) => {
     if (files.has(e.path)) return { value: files.get(e.path)! }
     if (e.path.endsWith('insideman-system.md')) {
@@ -86,9 +93,11 @@ async function bootPlugin(
     if (joined.includes('getent passwd')) return { value: { exitCode: 0, stdout: '/home/test\n/bin/bash\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('process.spawn', async function* () {
+  on('process.spawn', async function* (_$, e) {
     spawnCount++
-    yield { stream: 'stdout' as const, text: JSON.stringify({ event: 'ready', session_id: 'codex-t1', new: true }) + '\n' }
+    spawnedArgvs.push([...e.argv])
+    const backend = e.argv[e.argv.length - 1] === 'agy' ? 'agy' : 'codex'
+    yield { stream: 'stdout' as const, text: JSON.stringify({ event: 'ready', session_id: `${backend}-t1`, new: true }) + '\n' }
     if (spawnCount === 1) {
       // Wait for F1 to be opened (turn.complete -> flush -> openFinal runs right after ensureBridge returns)
       await clock.sleep(10)
@@ -138,6 +147,7 @@ async function bootPlugin(
     submittedPrompts,
     dropNextPrompt,
     spawnCount: () => spawnCount,
+    spawnedArgvs,
     settle: async () => {
       await clock.advance(20)
       await clock.settle()
@@ -674,6 +684,137 @@ describe('Layer 2 UI polish and revision lifecycle hooks', () => {
       await h.settle()
       expect(h.spawnCount()).toBe(1)
       const rulesFile = h.files.get('/home/test/.claude/insideman/sessions/sess-ui-test/state/codex/rules.json')
+      expect(rulesFile).toBeDefined()
+      expect(JSON.parse(rulesFile!).rulesHash).toMatch(/^[a-f0-9]{16}$/)
+      expect(JSON.parse(rulesFile!).rulesHash).not.toBe('0000000000000000')
+    } finally {
+      await h.endSession()
+    }
+  })
+
+  test('INSIDEMAN_BACKENDS=agy loads cleanly, keeps workspace config in agy_insideman.py, and supports /insideman parallel agy on|off', async ($, on) => {
+    const sessRoot = '/home/test/.claude/insideman/sessions/sess-ui-test'
+    const runCmd = (args: string) => $.command.run({ command: 'insideman', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+    const composePrompt = () => $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
+    const h = await bootPlugin($, on, { INSIDEMAN_BACKENDS: 'agy' })
+    try {
+      const status = await runCmd('status')
+      expect(status.text).toContain('Antigravity only')
+      expect(status.text).toContain('gemini-4-neon, effort xhigh')
+      expect(status.text).toContain('parallel review off')
+
+      const composed = await composePrompt()
+      const proto = composed.sections.find(s => s.id === 'insideman:protocol')
+      expect(proto?.text).toContain('an Antigravity session')
+
+      // Enable and disable parallel mode before first conversation -> persists parallel.json without mutating .agents/ or settings.json
+      const onRes = await runCmd('parallel agy on')
+      expect(onRes.text).toContain('Antigravity parallel review on')
+      expect(JSON.parse(h.files.get(`${sessRoot}/state/agy/parallel.json`)!)).toEqual({ enabled: true })
+      expect(h.files.has(`${sessRoot}/state/agy/settings.json`)).toBe(false)
+      expect(h.files.has(`${sessRoot}/work-agy/.agents/mcp_config.json`)).toBe(false)
+
+      const offRes = await runCmd('parallel agy off')
+      expect(offRes.text).toContain('Antigravity parallel review off')
+      expect(JSON.parse(h.files.get(`${sessRoot}/state/agy/parallel.json`)!)).toEqual({ enabled: false })
+
+      // After first turn starts the bridge, state/agy/system.md and state/agy/rules.json are written;
+      // toggling parallel on and cancelling back to off never causes a spurious rules-update pending state.
+      await runFirstTurnAndWake($, h, 'dddddddd-2222-3333-4444-555555555555')
+      expect(h.files.has(`${sessRoot}/state/agy/system.md`)).toBe(true)
+      const rulesHash = JSON.parse(h.files.get(`${sessRoot}/state/agy/rules.json`)!).rulesHash as string
+      expect(rulesHash).toMatch(/^[a-f0-9]{16}$/)
+      expect(h.files.has(`${sessRoot}/state/agy/settings.json`)).toBe(false)
+
+      h.files.set(`${sessRoot}/state/agy/thread.json`, JSON.stringify({
+        threadId: 'agy-t1',
+        parallelReview: false,
+        rulesHash,
+      }))
+
+      await runCmd('parallel agy on')
+      const switchingStatus = await runCmd('status')
+      expect(switchingStatus.text).toContain('parallel review off (switching to on)')
+      expect(switchingStatus.text).not.toContain('updating reviewer rules')
+
+      const cancelRes = await runCmd('parallel agy off')
+      expect(cancelRes.text).toContain('The pending mode change was cancelled.')
+      expect(cancelRes.text).not.toContain('rules update is still pending')
+      const cancelledStatus = await runCmd('status')
+      expect(cancelledStatus.text).toContain('parallel review off ·')
+      expect(cancelledStatus.text).not.toContain('updating reviewer rules')
+    } finally {
+      await h.endSession()
+    }
+  })
+
+  test('INSIDEMAN_BACKENDS=codex,agy and /insideman use handle whitespace around commas and multi-backend protocol', async ($, on) => {
+    const runCmd = (args: string) => $.command.run({ command: 'insideman', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+    const composePrompt = () => $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
+    const h = await bootPlugin($, on, { INSIDEMAN_BACKENDS: 'codex,agy' })
+    try {
+      const status = await runCmd('status')
+      expect(status.text).toContain('Codex and Antigravity both on')
+      expect(status.text).toContain('Codex insideman')
+      expect(status.text).toContain('Antigravity insideman')
+
+      const composed = await composePrompt()
+      expect(composed.sections.find(s => s.id === 'insideman:protocol')?.text).toContain('two other agent sessions (one Codex, one Antigravity)')
+
+      const useAll = await runCmd('use all')
+      expect(useAll.text).toContain('all three insidemen')
+      const composedAll = await composePrompt()
+      expect(composedAll.sections.find(s => s.id === 'insideman:protocol')?.text).toContain('three other agent sessions (Claude, Codex, and Antigravity)')
+
+      const useSpacedComma = await runCmd('use codex, agy')
+      expect(useSpacedComma.text).toContain('both the Codex and Antigravity insidemen')
+
+      const useBadSpaces = await runCmd('use codex agy')
+      expect(useBadSpaces.text).toContain('Usage: /insideman use')
+    } finally {
+      await h.endSession()
+    }
+  })
+
+  test('Antigravity env derives effort from suffixed INSIDEMAN_AGY_MODEL and respects explicit empty INSIDEMAN_AGY_EFFORT', async ($, on) => {
+    const runCmd = (args: string) => $.command.run({ command: 'insideman', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+    const h1 = await bootPlugin($, on, { INSIDEMAN_BACKENDS: 'agy', INSIDEMAN_AGY_MODEL: 'gemini-4-carbon-high' })
+    try {
+      const st1 = await runCmd('status')
+      expect(st1.text).toContain('gemini-4-carbon, effort high')
+    } finally {
+      await h1.endSession()
+    }
+  })
+
+  test('explicit empty INSIDEMAN_AGY_EFFORT omits effort in status and allows /insideman model agy <model>', async ($, on) => {
+    const runCmd = (args: string) => $.command.run({ command: 'insideman', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+    const h = await bootPlugin($, on, { INSIDEMAN_BACKENDS: 'agy', INSIDEMAN_AGY_EFFORT: '' })
+    try {
+      const st = await runCmd('status')
+      expect(st.text).toContain('· gemini-4-neon · parallel review')
+      expect(st.text).not.toContain('effort xhigh')
+      const switched = await runCmd('model agy gemini-4-carbon')
+      expect(switched.text).toContain('Antigravity insideman: gemini-4-carbon (set for this session)')
+    } finally {
+      await h.endSession()
+    }
+  })
+
+  test('bind starts Antigravity bridge on resume when state/agy/thread.json rulesHash is stale', async ($, on) => {
+    const sessRoot = '/home/test/.claude/insideman/sessions/sess-ui-test'
+    const h = await bootPlugin($, on, { INSIDEMAN_BACKENDS: 'agy' }, {
+      [`${sessRoot}/state/agy/thread.json`]: JSON.stringify({
+        threadId: 'old-agy-conv',
+        parallelReview: false,
+        rulesHash: '0000000000000000',
+      }),
+    })
+    try {
+      await h.settle()
+      expect(h.spawnCount()).toBe(1)
+      expect(h.spawnedArgvs[0]?.at(-1)).toBe('agy')
+      const rulesFile = h.files.get(`${sessRoot}/state/agy/rules.json`)
       expect(rulesFile).toBeDefined()
       expect(JSON.parse(rulesFile!).rulesHash).toMatch(/^[a-f0-9]{16}$/)
       expect(JSON.parse(rulesFile!).rulesHash).not.toBe('0000000000000000')

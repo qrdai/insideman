@@ -4,8 +4,9 @@
 // The insideman is one long-lived `claude` process per main session, kept by bin/bridge.py. The mod streams what
 // happens in the main session to it (state/inbox/), and the bridge hands back what the insideman does with its
 // note tools (send_note, retract_note, resolve_note, final_review_done) on its stdout.
-// A session can use a Codex insideman instead of it or beside it (/insideman use claude|codex|both): a `codex app-server`
-// thread kept by its own bridge (state/codex/), fed the same activity, with the same note tools.
+// A session can use a Codex or Antigravity (`agy`) insideman instead of it or beside it
+// (/insideman use claude|codex|agy|both|all): `codex app-server` (state/codex/) or `agy stream-json` (state/agy/),
+// each kept by its own bridge, fed the same activity, with the same note tools.
 import type { EngineInterface, Register, RenderElement } from 'claude-code'
 import {
   isIgnored,
@@ -16,7 +17,8 @@ import {
   MAX_NON_BLOCKER_DEFAULT,
   resolveMaxNotes,
   codexRulesOf,
-  protocolWithCodex,
+  agyRulesOf,
+  protocolForBackends,
   renderResidentIo,
   composeWakeLines,
   supersededGroupOf,
@@ -66,19 +68,23 @@ const REPLY_TOOL = `mcp__${PLUGIN}__reply`
 const FINAL_CAP_MS = 5 * 60_000 // two insidemen: a final review waits this long for both, then goes on with what came in
 
 // The insidemen a session can run. claude: `claude -p` (records in state/, cwd work/); codex: `codex app-server`
-// (records in state/codex/, cwd work-codex/).
-type Cop = 'claude' | 'codex'
-const LABEL: Record<Cop, string> = { claude: 'Claude', codex: 'Codex' }
-const other = (c: Cop): Cop => (c === 'claude' ? 'codex' : 'claude')
-const byOf = (n: Note): Cop => (n.by === 'codex' ? 'codex' : 'claude') // a record from before has no author: Claude's
+// (records in state/codex/, cwd work-codex/); agy: `agy stream-json` (records in state/agy/, cwd work-agy/).
+type Cop = 'claude' | 'codex' | 'agy'
+type ThreadCop = 'codex' | 'agy'
+const ALL_COPS: readonly Cop[] = ['claude', 'codex', 'agy']
+const THREAD_COPS: readonly ThreadCop[] = ['codex', 'agy']
+const LABEL: Record<Cop, string> = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' }
+const others = (c: Cop, cops: readonly Cop[]): Cop[] => cops.filter(x => x !== c)
+const byOf = (n: Note): Cop => (n.by === 'codex' || n.by === 'agy' ? n.by : 'claude') // a record from before has no author: Claude's
+const perCop = <T>(fn: () => T): Record<Cop, T> => ({ claude: fn(), codex: fn(), agy: fn() })
 
-/** Per-insideman conversation state. The Claude insideman's lives in Meta's own fields (older records); the Codex one's in meta.codex. */
+/** Per-insideman conversation state. The Claude insideman's lives in Meta's own fields (older records); Codex/Antigravity live in meta.codex / meta.agy. */
 type Lane = { ledgerInConversation?: boolean; catchUp: boolean; missed?: boolean; rounds: number }
-type CodexMeta = Lane & {
+type ThreadMeta = Lane & {
   threadId: string
   started: boolean
-  fileKey: string // charter and goal written into state/codex/system.md last
-  startKey: string // ... as its thread started with them (a Codex thread keeps the instructions it started with)
+  fileKey: string // charter and goal written into state/<cop>/system.md last
+  startKey: string // ... as its thread/conversation started with them (frozen on resume)
   sentKey: string // ... as last sent to it in a message (instructionsUpdate), since its start or last compaction
 }
 
@@ -96,13 +102,14 @@ type Meta = {
   systemKey: string
   ledgerSeq: number
   ledgerInConversation?: boolean // the insideman holds the whole ledger in its context (sent since its start or last compaction)
-  missed?: boolean // activity went out to the other insideman while this one could not run: it reads the transcript
+  missed?: boolean // activity went out to another insideman while this one could not run: it reads the transcript
   noteSeq: number
   finalSeq: number
   lastStep: number
   insidemen?: Cop[] // the insidemen this session uses (/insideman use); unset: INSIDEMAN_BACKENDS
   models?: Partial<Record<Cop, { model?: string; effort?: string }>> // /insideman model: this session's choice over the defaults
-  codex?: CodexMeta
+  codex?: ThreadMeta
+  agy?: ThreadMeta
 }
 
 // One main session's records. One object per main session id for the life of the process, so an event that
@@ -148,6 +155,7 @@ function newFinal(id: string, turnSeq: number, answer: string, extra: Partial<Fi
 type ReviewMode = 'stream' | 'turn' | 'agent-end'
 type SyncBacklog = 'off' | 'strict' | number
 const SYNC_CAP_MS = 30_000
+const AGY_EFFORT_SUFFIX = /^(.+)-(low|medium|high|xhigh|max)$/i
 
 const S = {
   active: false,
@@ -166,9 +174,10 @@ const S = {
   bufferChars: 0,
   bufferFrom: 0,
   replies: [] as string[],
-  feedback: { claude: [], codex: [] } as Record<Cop, string[]>, // what became of each insideman's notes, and the other's
+  feedback: perCop(() => [] as string[]), // what became of each insideman's notes, and peers'
   defaultCops: ['codex'] as Cop[], // INSIDEMAN_BACKENDS: the insidemen a session starts with
   codexEnv: {} as Record<string, string>, // INSIDEMAN_CODEX_MODEL / _EFFORT / _BIN / _PARALLEL_REVIEW, for its bridge and attach
+  agyEnv: {} as Record<string, string>, // INSIDEMAN_AGY_MODEL / _EFFORT / _BIN / _PARALLEL_REVIEW, for its bridge and attach
   claudeEnv: {} as { model?: string; effort?: string }, // INSIDEMAN_MODEL / _EFFORT (insideman-run.sh reads them; shown in /insideman)
   home: '',
   realHome: '', // the account's home folder (password database), whatever HOME a settings file sets
@@ -182,8 +191,11 @@ const S = {
   oldSettings: [] as string[], // copies of the authentication an older version left and that could not be emptied
   codexHome: '', // Codex's config and login folder: CODEX_HOME as user-level settings or the environment give it
   codexRules: '',
+  agyRules: '',
   rulesHash: '', // short SHA-256 of S.rules for Claude system.md cache invalidation
   codexRulesHash: '', // short SHA-256 of Codex base rules for thread rollover on resume
+  agyRulesHash: '', // short SHA-256 of Antigravity base rules + webSearch for conversation rollover on resume
+  agyModelsCache: null as { at: number; map: Map<string, string[]> } | null, // cached `agy models` lookup
   uiPolish: true, // INSIDEMAN_UI_POLISH=0 disables Layer 2 ui.render hooks
   foldSuperseded: true, // INSIDEMAN_FOLD_SUPERSEDED=0 disables folding superseded earlier replies
   wakeRevision: null as RevisionOf | null, // FINAL + notes that triggered the active/pending wake
@@ -225,9 +237,9 @@ const S = {
   skipBoundaryCount: false, // the update before the next step boundary was counted at a blocked stop already
   bufferLedger: new Set<string>(), // ledger ids whose rows wait in the buffer (not repeated by the ledger replay)
   keyCalls: new Set<string>(), // test commands whose result will be a key moment
-  crashes: { claude: 0, codex: 0 } as Record<Cop, number>,
-  startError: { claude: '', codex: '' } as Record<Cop, string>, // why its last start failed, when the bridge said
-  settingsAt: { claude: 0, codex: 0 } as Record<Cop, number>, // the insideman's model or effort last changed (/insideman model)
+  crashes: perCop(() => 0),
+  startError: perCop(() => ''), // why its last start failed, when the bridge said
+  settingsAt: perCop(() => 0), // the insideman's model or effort last changed (/insideman model)
   ownerPid: '', // this Claude Code process: its inbox files are named for it
   hintSent: false, // the first note of this process carries how to handle notes
   wakeContext: null as string | null, // pending idle wake instruction (delivered via $.session.append; tracks idle preemption)
@@ -321,7 +333,8 @@ async function readAll($: $T, path: string): Promise<string> {
 }
 
 const stateOf = (s: Sess) => `${s.dir}/state`
-const copDir = (s: Sess, cop: Cop) => (cop === 'claude' ? stateOf(s) : `${stateOf(s)}/codex`) // an insideman's inbox, lock, status
+const copDir = (s: Sess, cop: Cop) => (cop === 'claude' ? stateOf(s) : `${stateOf(s)}/${cop}`) // an insideman's inbox, lock, status
+const workDir = (s: Sess, cop: Cop) => (cop === 'claude' ? `${s.dir}/work` : `${s.dir}/work-${cop}`) // an insideman's cwd
 const projectCharterPath = (s: Sess) => `${S.base}/projects/${projectKey(s.meta.mainCwd)}/charter.json`
 const insidemanTranscript = (s: Sess) => `${S.cfg}/projects/${slugOf(`${s.dir}/work`)}/${s.meta.insidemanId}.jsonl`
 const saveMeta = ($: $T, s: Sess) => writeJson($, `${stateOf(s)}/meta.json`, s.meta)
@@ -457,12 +470,18 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
     S.rules = S.rules
       .replace('run the tests yourself where that does not compete with the main agent\'s own runs, ', '')
       .replace('and keep notes in your working directory. Copy files into your working directory first when a check has to write.', 'and read what it changed.')
-  // which insidemen a session starts with (claude, codex, claude,codex or both); /insideman use changes it per session
+  // which insidemen a session starts with (claude, codex, agy, both, all, or any comma-separated subset); /insideman use changes it per session
   const backends = ((own('INSIDEMAN_BACKENDS', await $.env.get('INSIDEMAN_BACKENDS'))) ?? '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean)
-  const wanted = backends.includes('both') ? ['claude', 'codex'] : backends
-  const cops = (['claude', 'codex'] as const).filter(c => wanted.includes(c))
+  const wanted = new Set<string>()
+  for (const b of backends) {
+    if (b === 'both') { wanted.add('claude'); wanted.add('codex') }
+    else if (b === 'all') { for (const c of ALL_COPS) wanted.add(c) }
+    else wanted.add(b)
+  }
+  const cops = ALL_COPS.filter(c => wanted.has(c))
   S.defaultCops = cops.length ? [...cops] : ['codex']
   // (the engine wants each variable a module reads named literally at the call)
+  S.codexEnv = {}
   const codexModel = own('INSIDEMAN_CODEX_MODEL', await $.env.get('INSIDEMAN_CODEX_MODEL'))
   const codexEffort = own('INSIDEMAN_CODEX_EFFORT', await $.env.get('INSIDEMAN_CODEX_EFFORT'))
   const codexBin = own('INSIDEMAN_CODEX_BIN', await $.env.get('INSIDEMAN_CODEX_BIN'))
@@ -470,34 +489,80 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
   if (codexEffort) S.codexEnv.INSIDEMAN_CODEX_EFFORT = codexEffort
   if (codexBin) S.codexEnv.INSIDEMAN_CODEX_BIN = codexBin
   S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW = own('INSIDEMAN_CODEX_PARALLEL_REVIEW', await $.env.get('INSIDEMAN_CODEX_PARALLEL_REVIEW')) === '1' ? '1' : '0'
+  S.agyEnv = {}
+  const agyModel = own('INSIDEMAN_AGY_MODEL', await $.env.get('INSIDEMAN_AGY_MODEL'))?.trim()
+  const agyEffortRaw = own('INSIDEMAN_AGY_EFFORT', await $.env.get('INSIDEMAN_AGY_EFFORT'))
+  const agyBin = own('INSIDEMAN_AGY_BIN', await $.env.get('INSIDEMAN_AGY_BIN'))
+  if (agyEffortRaw !== undefined) {
+    const eff = agyEffortRaw.trim().toLowerCase()
+    if (agyModel) {
+      if (eff && !agyModel.toLowerCase().startsWith('gemini-pro-orchestrator')) {
+        const suffixed = agyModel.match(AGY_EFFORT_SUFFIX)
+        S.agyEnv.INSIDEMAN_AGY_MODEL = suffixed ? suffixed[1]! : agyModel
+      } else {
+        S.agyEnv.INSIDEMAN_AGY_MODEL = agyModel
+      }
+    }
+    S.agyEnv.INSIDEMAN_AGY_EFFORT = agyModel?.toLowerCase().startsWith('gemini-pro-orchestrator') ? '' : eff
+  } else if (agyModel) {
+    if (agyModel.toLowerCase().startsWith('gemini-pro-orchestrator')) {
+      S.agyEnv.INSIDEMAN_AGY_MODEL = agyModel
+      S.agyEnv.INSIDEMAN_AGY_EFFORT = ''
+    } else {
+      const suffixed = agyModel.match(AGY_EFFORT_SUFFIX)
+      if (suffixed) {
+        S.agyEnv.INSIDEMAN_AGY_MODEL = suffixed[1]!
+        S.agyEnv.INSIDEMAN_AGY_EFFORT = suffixed[2]!.toLowerCase()
+      } else {
+        S.agyEnv.INSIDEMAN_AGY_MODEL = agyModel
+      }
+    }
+  }
+  if (agyBin) S.agyEnv.INSIDEMAN_AGY_BIN = agyBin
+  S.agyEnv.INSIDEMAN_AGY_PARALLEL_REVIEW = own('INSIDEMAN_AGY_PARALLEL_REVIEW', await $.env.get('INSIDEMAN_AGY_PARALLEL_REVIEW')) === '1' ? '1' : '0'
   S.claudeEnv = { model: (own('INSIDEMAN_MODEL', await $.env.get('INSIDEMAN_MODEL'))) || undefined, effort: (own('INSIDEMAN_EFFORT', await $.env.get('INSIDEMAN_EFFORT'))) || undefined }
   S.home = home
   S.codexRules = codexRulesOf(S.rules)
+  S.agyRules = agyRulesOf(S.rules)
   S.rulesHash = await sha256Hex(S.rules)
   S.codexRulesHash = await sha256Hex(`${S.codexRules.trim()}\n\n${pairText('codex')}`)
+  S.agyRulesHash = await sha256Hex(`${S.agyRules.trim()}\n\n${pairText('agy')}\n\nwebSearch=${S.webSearch ? '1' : '0'}`)
+  S.agyModelsCache = null
 }
 
-/** For an insideman that runs beside another: how the other's notes reach it, and who judges the goal. */
-function pairText(me: Cop): string {
-  const o = LABEL[other(me)]
+/** For an insideman that runs beside others: how peers' notes reach it, and who judges the goal. */
+function pairText(me: Cop, active?: readonly Cop[]): string {
   if (me === 'claude') {
+    const peers = others('claude', active ?? ['claude', 'codex'])
+    if (peers.length <= 1) {
+      const o = LABEL[peers[0] ?? 'codex']
+      return [
+        '# Another insideman',
+        '',
+        `A second insideman (${o}) watches the same main session beside you, under the same rules, and its notes reach the main agent like yours. The activity messages tell you what it sends ("Another insideman (${o}) sent cN"). Do not repeat one of its open notes: the mod drops a note that does. You may raise again one of its notes that the main agent rebutted, with new evidence, as you would your own. Retract and resolve only your own notes.`,
+        '',
+        "Both of you review the reply that ends the main agent's turn; the main agent goes back to work, when it must, once both reviews are done.",
+      ].join('\n')
+    }
+    const list = peers.map(c => LABEL[c]).join(' and ')
     return [
-      '# Another insideman',
+      '# Other insidemen',
       '',
-      `A second insideman (${o}) watches the same main session beside you, under the same rules, and its notes reach the main agent like yours. The activity messages tell you what it sends ("The other insideman (${o}) sent cN"). Do not repeat one of its open notes: the mod drops a note that does. You may raise again one of its notes that the main agent rebutted, with new evidence, as you would your own. Retract and resolve only your own notes.`,
+      `Other insidemen (${list}) watch the same main session beside you, under the same rules, and their notes reach the main agent like yours. The activity messages tell you what they send ("Another insideman (<name>) sent cN"). Do not repeat one of their open notes: the mod drops a note that does. You may raise again one of their notes that the main agent rebutted, with new evidence, as you would your own. Retract and resolve only your own notes.`,
       '',
-      "Both of you review the reply that ends the main agent's turn; the main agent goes back to work, when it must, once both reviews are done.",
+      "All active insidemen review the reply that ends the main agent's turn; the main agent goes back to work, when it must, once all reviews are done.",
     ].join('\n')
   }
-  // the Codex insideman's prompt is written once for its thread, while the user may switch the Claude insideman on or off
+  // Codex and Antigravity freeze their instructions at start while other backends may be switched on or off.
+  const peerList = others(me, ALL_COPS).map(c => LABEL[c]).join(' or ')
   return [
-    '# Another insideman',
+    '# Other insidemen',
     '',
-    `The user may also run a second insideman (${o}) beside you, under the same rules; its notes reach the main agent like yours. While it runs, the activity messages tell you what it sends ("The other insideman (${o}) sent cN"). Do not repeat one of its open notes: the mod drops a note that does. You may raise again one of its notes that the main agent rebutted, with new evidence, as you would your own. Retract and resolve only your own notes.`,
+    `The user may also run other insidemen (${peerList}) beside you, under the same rules; their notes reach the main agent like yours. While another runs, the activity messages tell you what it sends ("Another insideman (<name>) sent cN"). Do not repeat one of their open notes: the mod drops a note that does. You may raise again one of their notes that the main agent rebutted, with new evidence, as you would your own. Retract and resolve only your own notes.`,
     '',
-    "When both of you run, both review the reply that ends the main agent's turn; the main agent goes back to work, when it must, once both reviews are done.",
+    "When more than one insideman runs, all of them review the reply that ends the main agent's turn; the main agent goes back to work, when it must, once all reviews are done.",
     '',
-    'A FINAL message says when to judge the user\'s goal ("Judge the user\'s goal too"). Without that line, call final_review_done with goal_status none: the Claude insideman judges it.',
+    'A FINAL message says when to judge the user\'s goal ("Judge the user\'s goal too"). Without that line, call final_review_done with goal_status none: another insideman judges it.',
   ].join('\n')
 }
 
@@ -515,35 +580,46 @@ function codexOn(s: Sess): boolean {
   return !S.tools && selected(s).includes('codex')
 }
 
+/** Whether this session runs an Antigravity insideman: asked for, and a working sandbox for `--sandbox`. */
+function agyOn(s: Sess): boolean {
+  return !S.tools && selected(s).includes('agy')
+}
+
 function activeCops(s: Sess): Cop[] {
   const out: Cop[] = []
   if (claudeOn(s)) out.push('claude')
   if (codexOn(s)) out.push('codex')
+  if (agyOn(s)) out.push('agy')
   return out
 }
 
-// Claude: what `claude --effort` takes. Codex: what its model cache lists per model (codex-cli 0.172), used when the
-// cache cannot be read.
-const EFFORTS: Record<Cop, string[]> = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] }
+// Claude: what `claude --effort` takes. Codex: what its model cache lists per model (codex-cli 0.172).
+// Antigravity: what `agy --effort` takes (or per-model efforts parsed from `agy models`).
+const EFFORTS: Record<Cop, string[]> = {
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  agy: ['low', 'medium', 'high', 'xhigh', 'max'],
+}
 
 /** An insideman's model and effort: this session's choice (/insideman model), else the environment's, else the default. */
 function modelOf(s: Sess, cop: Cop): { model: string; effort: string; chosen: { model?: string; effort?: string } } {
   const chosen = s.meta.models?.[cop] ?? {}
-  const env = cop === 'claude' ? S.claudeEnv : { model: S.codexEnv.INSIDEMAN_CODEX_MODEL, effort: S.codexEnv.INSIDEMAN_CODEX_EFFORT }
-  return resolveModel(cop, chosen, env)
+  const env = cop === 'claude'
+    ? S.claudeEnv
+    : cop === 'codex'
+      ? { model: S.codexEnv.INSIDEMAN_CODEX_MODEL, effort: S.codexEnv.INSIDEMAN_CODEX_EFFORT }
+      : { model: S.agyEnv.INSIDEMAN_AGY_MODEL, effort: S.agyEnv.INSIDEMAN_AGY_EFFORT }
+  const res = resolveModel(cop, chosen, env)
+  if (cop === 'agy' && res.model.toLowerCase().startsWith('gemini-pro-orchestrator')) return { ...res, effort: '' }
+  return res
 }
 
-/**
- * The session's model and effort for an insideman (/insideman model) where its bridge and insideman-attach read them at each
- * start. Written by /insideman model; a bridge start writes it only when it is missing (a choice recorded before the
- * file existed), so a second window's stale record cannot write over a newer choice.
- */
 /**
  * The session's choices as model.json holds them: the file is what a bridge uses, and another window on this session
  * may have changed it since this process read its record.
  */
 async function refreshModels($: $T, s: Sess): Promise<void> {
-  for (const cop of ['claude', 'codex'] as const) {
+  for (const cop of ALL_COPS) {
     const disk = await readJson<{ model?: unknown; effort?: unknown } | null>($, `${copDir(s, cop)}/model.json`, null)
     if (!disk) continue
     const choice: { model?: string; effort?: string } = {}
@@ -573,14 +649,58 @@ async function codexModels($: $T): Promise<Map<string, string[]> | null> {
   return new Map(cache.models.filter(m => m.slug).map(m => [m.slug!, (m.supported_reasoning_levels ?? []).map(l => String(l.effort ?? '')).filter(Boolean)]))
 }
 
-function newCodexMeta(catchUp: boolean): CodexMeta {
+const AGY_MODELS_TTL_MS = 5 * 60_000
+
+/** The Antigravity models this account can use and the efforts each takes (parsed from `agy models`); null when unavailable. */
+async function agyModels($: $T): Promise<Map<string, string[]> | null> {
+  if (S.agyModelsCache && Date.now() - S.agyModelsCache.at < AGY_MODELS_TTL_MS) return S.agyModelsCache.map
+  const env: Record<string, string> = { ...(await userLevelAuthEnv($)), HOME: S.realHome }
+  if (S.trustedPath) env.PATH = S.trustedPath
+  const candidates = S.agyEnv.INSIDEMAN_AGY_BIN
+    ? [S.agyEnv.INSIDEMAN_AGY_BIN]
+    : ['agy', `${S.realHome}/.gemini/antigravity-cli/bin/agy`, `${S.realHome}/.local/bin/agy`]
+  let stdout = ''
+  for (const bin of candidates) {
+    if (bin.startsWith('/') && !(await $.fs.exists(bin).catch(() => false))) continue
+    const r = await $.process.run([bin, 'models'], { env, timeoutMs: 10_000 }).catch(() => ({ exitCode: 1, stdout: '' }))
+    if (r.exitCode === 0 && r.stdout) {
+      stdout = String(r.stdout)
+      break
+    }
+  }
+  if (!stdout) return null
+  const map = new Map<string, string[]>()
+  for (const rawLine of stdout.split('\n')) {
+    const clean = (rawLine.split('\r').pop() ?? '').trim()
+    if (!clean) continue
+    const slug = clean.split(/\s+/)[0] ?? ''
+    if (!/^[a-z0-9][a-z0-9._-]+$/i.test(slug)) continue
+    const suffixed = !slug.toLowerCase().startsWith('gemini-pro-orchestrator') ? slug.match(AGY_EFFORT_SUFFIX) : null
+    if (suffixed) {
+      const base = suffixed[1]!
+      const eff = suffixed[2]!.toLowerCase()
+      const list = map.get(base) ?? []
+      if (!list.includes(eff)) list.push(eff)
+      map.set(base, list)
+    } else if (!map.has(slug)) {
+      map.set(slug, [])
+    }
+  }
+  if (!map.size) return null
+  S.agyModelsCache = { at: Date.now(), map }
+  return map
+}
+
+function newThreadMeta(catchUp: boolean): ThreadMeta {
   return { threadId: '', started: false, rounds: 0, catchUp, fileKey: '', startKey: '', sentKey: '' }
 }
 
 function lane(s: Sess, cop: Cop): Lane {
   if (cop === 'claude') return s.meta
   // first used: a session with history before this point (activity sent, or joined late) is read from its transcript
-  return (s.meta.codex ??= newCodexMeta(s.meta.catchUp || s.meta.rounds > 0 || s.meta.lastStep > 0))
+  const catchUp = s.meta.catchUp || s.meta.rounds > 0 || s.meta.lastStep > 0
+  if (cop === 'codex') return (s.meta.codex ??= newThreadMeta(catchUp))
+  return (s.meta.agy ??= newThreadMeta(catchUp))
 }
 
 function newMeta(id: string, cwd: string, transcriptPath: string): Meta {
@@ -630,7 +750,7 @@ async function loadSession($: $T, id: string): Promise<Sess> {
   if (!meta) throw new Error('insideman: no session record')
   const sess: Sess = {
     id, dir, meta, ledger, notes, goal: await readJsonFile<Goal | null>($, `${state}/goal.json`, null), outbox: [],
-    bridges: { claude: null, codex: null }, blocked: { claude: false, codex: false },
+    bridges: perCop(() => null as Bridge | null), blocked: perCop(() => false),
   }
   if (fresh) {
     await saveMeta($, sess)
@@ -664,7 +784,7 @@ async function bind($: $T): Promise<Sess> {
   const id = await $.session.id()
   if (S.cur && S.cur.id === id) return S.cur
   const prev = S.cur
-  for (const cop of ['claude', 'codex'] as const)
+  for (const cop of ALL_COPS)
     if (prev?.bridges[cop]?.alive) await sendToBridge($, prev, cop, { type: 'stop' }) // the old session's insidemen rest
   let sess = S.sessions.get(id)
   if (!sess) {
@@ -681,7 +801,7 @@ async function bind($: $T): Promise<Sess> {
   S.bufferLedger.clear()
   S.bufferChars = 0
   S.replies = []
-  S.feedback = { claude: [], codex: [] }
+  S.feedback = perCop(() => [] as string[])
   S.toolNames = new Map()
   S.keyCalls = new Set()
   S.finalOpen?.cap?.cancel()
@@ -692,13 +812,14 @@ async function bind($: $T): Promise<Sess> {
   S.lastTurnWasWake = false
   S.lastTurnWasGoalWake = false
   S.turnAssistantUuids = []
-  S.crashes = { claude: 0, codex: 0 }
+  S.crashes = perCop(() => 0)
   S.step = sess.meta.lastStep
   await deliverPending($, sess) // notes from an insideman turn that ended while this session was not live
   // messages left in an inbox (a reload, a crash): a bridge picks them up now, not at the next activity
   for (const cop of activeCops(sess)) {
     const waiting = (await $.fs.list(`${copDir(sess, cop)}/inbox`).catch(() => [])).some(f => f.name.endsWith('.json'))
-    if ((waiting || (cop === 'codex' && (await codexParallelState($, sess)).pending)) && !S.disabled) await ensureBridge($, sess, cop)
+    const pendingRollover = (cop === 'codex' || cop === 'agy') && (await threadBackendState($, sess, cop)).pending
+    if ((waiting || pendingRollover) && !S.disabled) await ensureBridge($, sess, cop)
   }
   updateStatus($)
   return sess
@@ -706,12 +827,12 @@ async function bind($: $T): Promise<Sess> {
 
 /** Where credentials live, under the home folder: the insideman reads none of it (Read deny rules, sandbox denyRead). */
 const CREDENTIAL_DIRS = ['.ssh', '.aws', '.azure', '.config/gcloud', '.config/gh', '.kube', '.docker', '.gnupg']
-const CREDENTIAL_FILES = ['.netrc', '.npmrc', '.pypirc', '.git-credentials', '.codex/auth.json', '.claude/.credentials.json', '.claude.json', '.claude/settings.json']
+const CREDENTIAL_FILES = ['.netrc', '.npmrc', '.pypirc', '.git-credentials', '.codex/auth.json', '.claude/.credentials.json', '.claude.json', '.claude/settings.json', '.gemini/antigravity-cli/antigravity-oauth-token']
 
 const AUTH_KEYS = ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'gcpAuthRefresh', 'forceLoginMethod', 'forceLoginOrgUUID']
 // every variable that picks an account, an endpoint or a config folder and that the launchers pass on
-// (insideman-run.sh keep, codex_insideman.py ENV_KEEP): Codex's (OPENAI_*, CODEX_HOME) and Claude Code's own included
-const AUTH_ENV = /^(OPENAI_[A-Z_]+|CODEX_HOME|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CONFIG_DIR|ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL|CUSTOM_HEADERS|VERTEX_PROJECT_ID|BEDROCK_BASE_URL|VERTEX_BASE_URL)|CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY)|CLAUDE_CODE_SKIP_(BEDROCK|VERTEX)_AUTH|AWS_[A-Z_]+|CLOUD_ML_REGION|GOOGLE_[A-Z_]+|VERTEX_REGION_[A-Z0-9_]+|HTTPS?_PROXY|NO_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_(FILE|DIR))$/i
+// (insideman-run.sh keep, codex_insideman.py / agy_insideman.py ENV_KEEP)
+const AUTH_ENV = /^(OPENAI_[A-Z_]+|CODEX_HOME|GEMINI_API_KEY|AGY_[A-Z_]+|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CONFIG_DIR|ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL|CUSTOM_HEADERS|VERTEX_PROJECT_ID|BEDROCK_BASE_URL|VERTEX_BASE_URL)|CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY)|CLAUDE_CODE_SKIP_(BEDROCK|VERTEX)_AUTH|AWS_[A-Z_]+|CLOUD_ML_REGION|GOOGLE_[A-Z_]+|VERTEX_REGION_[A-Z0-9_]+|HTTPS?_PROXY|NO_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_(FILE|DIR))$/i
 
 /** Settings layers the insideman's authentication may come from: the user's own and the organization's (managed;
  * later wins). Never a project's, a local file's or the command line's --settings: they could point it, and what only
@@ -906,15 +1027,16 @@ async function writeSystem($: $T, s: Sess, force: boolean): Promise<boolean> {
   const charter = await loadCharter($, s)
   // with a profile its rules are the standard, not files the main agent could write beside its workspace
   const files = S.profileDir ? [] : await rulesFiles($, s)
-  const pair = codexOn(s) // beside a Codex insideman: said in the prompt (a key without it when alone, as before)
-  const key = JSON.stringify(['ledger-as-message', S.rulesHash, charter, goal ? goal.condition : null, files, ...(pair ? ['pair:codex'] : [])])
+  const peers = others('claude', activeCops(s))
+  const pairKey = peers.length ? [`pair:${peers.join(',')}`] : []
+  const key = JSON.stringify(['ledger-as-message', S.rulesHash, charter, goal ? goal.condition : null, files, ...pairKey])
   if (!force && key === s.meta.systemKey && (await $.fs.exists(`${stateOf(s)}/system.md`))) return false
   const system = composeSystem({
-    rules: pair ? `${S.rules.trim()}\n\n${pairText('claude')}` : S.rules,
+    rules: peers.length ? `${S.rules.trim()}\n\n${pairText('claude', activeCops(s))}` : S.rules,
     mainId: s.id,
     mainCwd: s.meta.mainCwd,
     transcriptPath: s.meta.transcriptPath,
-    workDir: `${s.dir}/work`,
+    workDir: workDir(s, 'claude'),
     stateDir: stateOf(s),
     rulesFiles: files,
     charter,
@@ -926,8 +1048,8 @@ async function writeSystem($: $T, s: Sess, force: boolean): Promise<boolean> {
   return true
 }
 
-/** The charter and goal as one key: what a Codex insideman's instructions hold (see CodexMeta). */
-async function codexKey($: $T, s: Sess): Promise<{ key: string; charter: CharterEntry[] }> {
+/** The charter and goal as one key: what a Codex or Antigravity insideman's frozen instructions hold (see ThreadMeta). */
+async function threadKey($: $T, s: Sess): Promise<{ key: string; charter: CharterEntry[] }> {
   const charter = await loadCharter($, s)
   const goal = s.goal && s.goal.status === 'active' ? s.goal.condition : null
   return { key: JSON.stringify([charter, goal]), charter }
@@ -938,16 +1060,16 @@ async function codexKey($: $T, s: Sess): Promise<{ key: string; charter: Charter
  * of charter or goal reach it as a message instead (flush, composeInstructionsUpdate).
  */
 async function writeSystemCodex($: $T, s: Sess): Promise<void> {
-  const m = lane(s, 'codex') as CodexMeta
-  const { key, charter } = await codexKey($, s)
+  const m = lane(s, 'codex') as ThreadMeta
+  const { key, charter } = await threadKey($, s)
   const goal = s.goal && s.goal.status === 'active' ? s.goal : null
   const files = S.profileDir ? [] : await rulesFiles($, s)
   const system = composeSystem({
-    rules: `${S.codexRules.trim()}\n\n${pairText('codex')}`, // its thread keeps this prompt while the Claude insideman comes and goes
+    rules: `${S.codexRules.trim()}\n\n${pairText('codex')}`, // its thread keeps this prompt while other insidemen come and go
     mainId: s.id,
     mainCwd: s.meta.mainCwd,
     transcriptPath: s.meta.transcriptPath,
-    workDir: `${s.dir}/work-codex`,
+    workDir: workDir(s, 'codex'),
     stateDir: stateOf(s),
     rulesFiles: files,
     charter,
@@ -970,12 +1092,53 @@ async function writeSystemCodex($: $T, s: Sess): Promise<void> {
   await saveMeta($, s)
 }
 
-/** After a change of charter or goal: a running Claude insideman restarts to read the rebuilt prompt; a Codex insideman gets it as a message. */
+/**
+ * The Antigravity (`agy`) insideman's system prompt (state/agy/system.md) and base-rules hash (state/agy/rules.json).
+ * Workspace `.agents/` files and `state/agy/settings.json` are generated solely by `plugin/bin/agy_insideman.py` at
+ * bridge start and attach, so a running reviewer's `.agents/` directory is never mutated mid-turn.
+ */
+async function writeSystemAgy($: $T, s: Sess): Promise<void> {
+  const m = lane(s, 'agy') as ThreadMeta
+  const { key, charter } = await threadKey($, s)
+  const goal = s.goal && s.goal.status === 'active' ? s.goal : null
+  const files = S.profileDir ? [] : await rulesFiles($, s)
+  const agyState = copDir(s, 'agy')
+  const system = composeSystem({
+    rules: `${S.agyRules.trim()}\n\n${pairText('agy')}`,
+    mainId: s.id,
+    mainCwd: s.meta.mainCwd,
+    transcriptPath: s.meta.transcriptPath,
+    workDir: workDir(s, 'agy'),
+    stateDir: stateOf(s),
+    rulesFiles: files,
+    charter,
+    goal,
+  })
+  await $.fs.write(`${agyState}/system.md`, system)
+  await writeJson($, `${agyState}/rules.json`, { rulesHash: S.agyRulesHash })
+  m.fileKey = key
+  if (!m.threadId) {
+    const t = await readJson<{ threadId?: string } | null>($, `${agyState}/thread.json`, null)
+    if (t?.threadId) {
+      m.threadId = t.threadId
+      if (!m.startKey) m.startKey = 'unknown'
+    } else {
+      m.startKey = key
+    }
+  }
+  await saveMeta($, s)
+}
+
+/** After a change of charter or goal: a running Claude insideman restarts to read the rebuilt prompt; Codex/Antigravity get it as a message. */
 async function refreshSystem($: $T, s: Sess): Promise<void> {
   const changed = await writeSystem($, s, false)
   if (changed && claudeOn(s) && s.bridges.claude?.alive) await sendToBridge($, s, 'claude', { type: 'restart' })
   if (codexOn(s)) {
     await writeSystemCodex($, s) // also ready for a new thread if a parallel-mode handoff is waiting
+    if (S.cur === s) scheduleFlush($, true)
+  }
+  if (agyOn(s)) {
+    await writeSystemAgy($, s)
     if (S.cur === s) scheduleFlush($, true)
   }
 }
@@ -1013,7 +1176,7 @@ async function ensureBridge($: $T, s: Sess, cop: Cop = 'claude'): Promise<boolea
     await ensureModelFile($, s, 'claude') // this session's model and effort, which the bridge reads at each start
     // (what insideman-attach needs to open it as the bridge runs it, attach.json, the bridge writes once it holds the lock)
     argv = [S.python, `${S.root}/bin/bridge.py`, s.dir, s.meta.insidemanId, mode, s.meta.mainCwd, S.ownerPid]
-  } else {
+  } else if (cop === 'codex') {
     if (S.tools) {
       S.lastError = 'no working sandbox (bwrap, socat): no Codex insideman, which reads files with its shell; see install.sh'
       return false
@@ -1024,6 +1187,16 @@ async function ensureBridge($: $T, s: Sess, cop: Cop = 'claude'): Promise<boolea
     await ensureModelFile($, s, 'codex') // this session's model and effort, over the environment's, read at each start
     // (attach.json: written by the bridge once it holds the lock, see above)
     argv = [S.python, `${S.root}/bin/bridge.py`, s.dir, 'codex', 'resume', s.meta.mainCwd, S.ownerPid, 'codex']
+  } else {
+    if (S.tools) {
+      S.lastError = 'no working sandbox (bwrap, socat): no Antigravity insideman; see install.sh'
+      return false
+    }
+    await writeSystemAgy($, s)
+    Object.assign(env, S.agyEnv)
+    if (S.profileDir) env.INSIDEMAN_PROFILE = S.profileDir // the bridge gives notes_mcp.py its kinds
+    await ensureModelFile($, s, 'agy') // this session's model and effort, over the environment's, read at each start
+    argv = [S.python, `${S.root}/bin/bridge.py`, s.dir, 'agy', 'resume', s.meta.mainCwd, S.ownerPid, 'agy']
   }
   env.INSIDEMAN_SETTINGS_FILE = settingsFile(s) // insideman-run.sh passes it to the insideman (--settings)
   const bridge: Bridge = { startedAt: Date.now(), alive: true, inboxSeq: s.bridges[cop]?.inboxSeq ?? 0 }
@@ -1073,7 +1246,7 @@ async function readBridge($: $T, s: Sess, cop: Cop, bridge: Bridge, stream: Asyn
   log($, `${cop} bridge for ${s.id} ended${errText ? `: ${clip(errText, 300)}` : ''}`)
   // Messages still in the inbox would wait for the next activity: start a new bridge for them soon
   const waiting = (await $.fs.list(`${copDir(s, cop)}/inbox`).catch(() => [])).some(f => f.name.endsWith('.json'))
-    || (cop === 'codex' && (await codexParallelState($, s)).pending)
+    || ((cop === 'codex' || cop === 'agy') && (await threadBackendState($, s, cop)).pending)
   if (waiting && S.cur === s && S.active && !S.disabled && S.crashes[cop] < BRIDGE_CRASHES && activeCops(s).includes(cop)) {
     $.clock.after(5000, () => enqueue(() => (S.cur === s && activeCops(s).includes(cop) ? ensureBridge($, s, cop) : undefined)))
   }
@@ -1104,24 +1277,27 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
         return
       }
       {
-        const m = lane(s, 'codex') as CodexMeta
+        const m = lane(s, cop) as ThreadMeta
         m.threadId = String(ev.session_id ?? '')
         m.started = true
         if (ev.new) {
-          m.startKey = m.fileKey // the new thread read state/codex/system.md as last written
+          m.startKey = m.fileKey // the new thread/conversation read state/<cop>/system.md as last written
           m.sentKey = ''
         }
         if (ev.handoff && ev.handoffToken && /^[a-f0-9]{32}$/.test(ev.handoffToken)) {
           // Old-parent tool events are handled on this same chain before ready. The bridge waits for this snapshot
           // and its completed turn, so none of the queued activity can get ahead of the replacement's context.
-          const { key, charter } = await codexKey($, s)
+          const { key, charter } = await threadKey($, s)
           const reason = ev.handoffReason === 'rules' ? 'rules' : 'parallel'
-          const text = composeReviewerHandoff({ previousThreadId: ev.handoff, transcriptPath: s.meta.transcriptPath,
-            stateDir: stateOf(s), ledger: s.ledger, maxChars: LEDGER_MAX_CHARS, notes: s.notes, charter, goal: s.goal, reason })
-          const fo = S.cur === s && S.finalOpen?.waiting.has('codex') ? S.finalOpen : null
+          const text = composeReviewerHandoff({
+            previousThreadId: ev.handoff, transcriptPath: s.meta.transcriptPath,
+            stateDir: stateOf(s), ledger: s.ledger, maxChars: LEDGER_MAX_CHARS, notes: s.notes, charter, goal: s.goal, reason,
+            label: LABEL[cop], otherLabels: others(cop, ALL_COPS).map(c => LABEL[c]),
+          })
+          const fo = S.cur === s && S.finalOpen?.waiting.has(cop) ? S.finalOpen : null
           const finalText = fo ? composeActivity({ fromStep: S.step, toStep: S.step, mainRunning: S.mainRunning,
             catchUp: null, replies: [], feedback: [], rows: [], final: { id: fo.id, answer: fo.answer,
-              goal: fo.judge === 'codex' || (fo.judge === null && finalJudge(s, [...fo.waiting]) === 'codex') ? s.goal : null,
+              goal: fo.judge === cop || (fo.judge === null && finalJudge(s, [...fo.waiting]) === cop) ? s.goal : null,
               background: S.background, ...(fo.revisionOf ? { revisionOf: fo.revisionOf } : {}) } }) : undefined
           await writeJson($, `${copDir(s, cop)}/inbox/handoff-${ev.handoffToken}.json`, { type: 'handoff',
             threadId: m.threadId, handoffToken: ev.handoffToken, text, ...(fo ? { finalId: fo.id, finalText } : {}) })
@@ -1157,10 +1333,10 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
       return
     }
     case 'compacted':
-      // its context was summarised: the ledger goes to it again, verbatim, in a message now (no restart); a Codex
-      // insideman also gets the charter and goal again when they changed since its thread started
+      // its context was summarised: the ledger goes to it again, verbatim, in a message now (no restart); Codex and
+      // Antigravity also get the charter and goal again when they changed since their conversation started
       lane(s, cop).ledgerInConversation = false
-      if (cop === 'codex') (lane(s, 'codex') as CodexMeta).sentKey = ''
+      if (cop === 'codex' || cop === 'agy') (lane(s, cop) as ThreadMeta).sentKey = ''
       await saveMeta($, s)
       if (S.cur === s) enqueue(() => flush($, null))
       return
@@ -1192,6 +1368,9 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
       if (cop === 'codex' && /^codex: (could not run|thread\/(start|resume)|thread settings|initialize|no system)/.test(ev.text)) {
         S.startError[cop] = clip(String(ev.text).replace(/^codex: /, ''), 300) // kept for the exit and failed messages after it
         S.lastError = `Codex insideman: ${S.startError[cop]}`
+      } else if (cop === 'agy' && /^agy: (could not run|init|no system|workspace|conversation resume|handoff|timed out)/.test(ev.text)) {
+        S.startError[cop] = clip(String(ev.text).replace(/^agy: /, ''), 300)
+        S.lastError = `Antigravity insideman: ${S.startError[cop]}`
       }
       return
     case 'paused':
@@ -1202,8 +1381,8 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
       // back from insideman-attach: what the user had it keep is in the charter files, not yet in its prompt
       if (cop === 'claude') await writeSystem($, s, false)
       else if (S.cur === s) {
-        // a Codex insideman was told in its thread that the user is there; and it gets a changed charter as a message
-        S.feedback.codex.push('- The user has left your session. Activity from the main session reaches you again; answer through your tools as before.')
+        // Codex/Antigravity were told in their conversation that the user is there; and they get a changed charter as a message
+        S.feedback[cop].push('- The user has left your session. Activity from the main session reaches you again; answer through your tools as before.')
         scheduleFlush($, true)
       }
       return
@@ -1261,7 +1440,7 @@ async function onRow($: $T, row: RowInput): Promise<void> {
         S.idleWakes = 0
         S.wakeRevision = null
         S.wakeSupersededIds = null
-        S.crashes = { claude: 0, codex: 0 } // the user is back: a bridge that kept crashing gets another chance
+        S.crashes = perCop(() => 0) // the user is back: a bridge that kept crashing gets another chance
         if (sess.goal) sess.goal.idleWakes = 0
       }
       sess.ledger.push({ id: `u${++sess.meta.ledgerSeq}`, at: new Date().toISOString(), step: S.step, source: w.source, text: w.text })
@@ -1340,10 +1519,10 @@ async function flushWith($: $T, sess: Sess, replies: string[], final: FinalSpec 
     const gotFinal = !!final && (!finalTo || finalTo.includes(cop))
     let update: string | null = null
     let updateKey: string | null = null
-    if (cop === 'codex') {
-      // what its instructions hold: those its thread started with, or the update sent since (until its next compaction)
-      const m = lane(sess, 'codex') as CodexMeta
-      const { key, charter } = await codexKey($, sess)
+    if (cop === 'codex' || cop === 'agy') {
+      // what its instructions hold: those its thread/conversation started with, or the update sent since (until compaction)
+      const m = lane(sess, cop) as ThreadMeta
+      const { key, charter } = await threadKey($, sess)
       if (m.startKey && key !== (m.sentKey || m.startKey)) {
         update = composeInstructionsUpdate(charter, sess.goal)
         updateKey = key
@@ -1395,7 +1574,7 @@ async function flushWith($: $T, sess: Sess, replies: string[], final: FinalSpec 
     ln.catchUp = false
     ln.missed = false
     if (sess.ledger.length) ln.ledgerInConversation = true
-    if (o.need.updateKey) (ln as CodexMeta).sentKey = o.need.updateKey
+    if (o.need.updateKey) (ln as ThreadMeta).sentKey = o.need.updateKey
     S.feedback[o.cop] = []
   }
   startSending()
@@ -1414,8 +1593,8 @@ async function leaveFinal($: $T, s: Sess, cop: Cop, always = false): Promise<voi
   fo.waiting.delete(cop)
   log($, `final review ${fo.id}: ${cop} left it`)
   if (fo.judge === cop && s.goal?.status === 'active') {
-    // it was to judge the goal: the other insideman judges it instead (again, if it has already reviewed this reply)
-    const next = [...fo.waiting][0] ?? (fo.pair ? activeCops(s).find(c => c !== cop) : undefined)
+    // it was to judge the goal: the highest-priority remaining insideman judges it instead
+    const next = finalJudge(s, [...fo.waiting]) ?? (fo.pair ? finalJudge(s, activeCops(s).filter(c => c !== cop)) : null)
     if (next) {
       fo.judge = next
       fo.waiting.add(next)
@@ -1430,10 +1609,11 @@ async function leaveFinal($: $T, s: Sess, cop: Cop, always = false): Promise<voi
   await afterFinalReview($, s, fo, fo.goalStatus ?? 'none', fo.goalReason ?? '')
 }
 
-/** Who judges the user's goal in a final review: the Claude insideman when it reviews, else the Codex one. */
+/** Who judges the user's goal in a final review: deterministic priority claude > codex > agy. */
 function finalJudge(s: Sess, cops: readonly Cop[]): Cop | null {
   if (!s.goal || s.goal.status !== 'active') return null
-  return cops.includes('claude') ? 'claude' : cops.includes('codex') ? 'codex' : null
+  for (const cop of ALL_COPS) if (cops.includes(cop)) return cop
+  return null
 }
 
 /** A FINAL went out to `got`: the review waits for each of them; with two, at most FINAL_CAP_MS. */
@@ -1519,10 +1699,12 @@ async function onInsidemanTool($: $T, s: Sess, cop: Cop, name: string, input: Re
       }
       if (aboutFinal && fo) fo.notes.push(n)
       S.feedback[cop].push(`- Note ${n.id} ("${clip(n.claim, 80)}") reached the main agent${n.status === 'delivered' ? '' : ' (pending)'}.`)
-      if (pair) {
-        // the other insideman hears of it soon, so it does not raise the same thing (a review of a FINAL included)
+      const peers = others(cop, activeCops(s))
+      if (peers.length) {
+        // peer insidemen hear of it soon, so they do not raise the same thing (a review of a FINAL included)
         const about = aboutFinal && fo ? `, about the final reply ${fo.id}` : ''
-        S.feedback[other(cop)].push(`- The other insideman (${LABEL[cop]}) sent ${n.id} (${n.kind}${about}): ${clip(n.claim, 400)}`)
+        const notice = `- Another insideman (${LABEL[cop]}) sent ${n.id} (${n.kind}${about}): ${clip(n.claim, 400)}`
+        for (const peer of peers) S.feedback[peer].push(notice)
         scheduleFlush($, false)
       }
     }
@@ -1554,7 +1736,7 @@ async function onInsidemanTool($: $T, s: Sess, cop: Cop, name: string, input: Re
     if (!n || n.status === 'retracted') return
     if (byOf(n) !== cop) {
       // each insideman answers for its own notes only
-      if (live) S.feedback[cop].push(`- ${id} is the other insideman's note: only it can ${name === 'retract_note' ? 'retract' : 'resolve'} it. Nothing changed.`)
+      if (live) S.feedback[cop].push(`- ${id} is another insideman's (${LABEL[byOf(n)]}) note: only it can ${name === 'retract_note' ? 'retract' : 'resolve'} it. Nothing changed.`)
       return
     }
     if (name === 'resolve_note') {
@@ -1629,7 +1811,8 @@ async function waitInsideman($: $T, args: string[], strict: boolean, more: reado
 
 /** The record folder wait-insideman.py gets first (it holds final-reviewed.json), and the other insidemen' after it. */
 function firstDir(s: Sess): string {
-  return claudeOn(s) ? stateOf(s) : copDir(s, 'codex')
+  const cops = activeCops(s)
+  return cops.length ? copDir(s, cops[0]!) : stateOf(s)
 }
 function moreDirs(s: Sess): string[] {
   return activeCops(s).map(c => copDir(s, c)).filter(d => d !== firstDir(s))
@@ -1904,19 +2087,23 @@ function noteLine(n: Note, withAuthor = false): string {
   return `${n.id} [${n.status}]${withAuthor ? ` ${LABEL[byOf(n)]}` : ''} ${n.severity} · ${n.kind} · ${short(n.claim, 160)}${reply}`
 }
 
-/** The explicit session choice wins over the initial environment. An existing thread's mode is its effective mode. */
-async function codexParallelState($: $T, sess: Sess) {
-  const dir = copDir(sess, 'codex')
+/** The explicit session choice wins over the initial environment. An existing thread/conversation's mode is its effective mode. */
+async function threadBackendState($: $T, sess: Sess, cop: ThreadCop) {
+  const dir = copDir(sess, cop)
   const saved = await readJson<{ threadId?: string; parallelReview?: boolean; handoffPending?: boolean; handoffReason?: string; rulesHash?: string } | null>($, `${dir}/thread.json`, null)
   const request = await readJson<{ enabled?: boolean } | null>($, `${dir}/parallel.json`, null)
   const rulesFile = await readJson<{ rulesHash?: string } | null>($, `${dir}/rules.json`, null)
   const chosen = typeof request?.enabled === 'boolean' ? request.enabled : undefined
   const existing = await $.fs.exists(`${dir}/thread.json`)
   const hasThread = typeof saved?.threadId === 'string' && !!saved.threadId
-  const effective = existing ? hasThread && saved.parallelReview === true : chosen ?? S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW === '1'
+  const envDefault = cop === 'codex'
+    ? S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW === '1'
+    : S.agyEnv.INSIDEMAN_AGY_PARALLEL_REVIEW === '1'
+  const effective = existing ? hasThread && saved.parallelReview === true : chosen ?? envDefault
   const target = chosen ?? effective
   const parallelPending = existing && target !== effective
-  const targetRulesHash = S.codexRulesHash || (typeof rulesFile?.rulesHash === 'string' && rulesFile.rulesHash ? rulesFile.rulesHash : '')
+  const computedHash = cop === 'codex' ? S.codexRulesHash : S.agyRulesHash
+  const targetRulesHash = computedHash || (typeof rulesFile?.rulesHash === 'string' && rulesFile.rulesHash ? rulesFile.rulesHash : '')
   const rulesPending = Boolean(existing && hasThread && targetRulesHash && saved?.rulesHash !== targetRulesHash)
   const handoff = saved?.handoffPending === true
   const handoffReason = typeof saved?.handoffReason === 'string' ? saved.handoffReason : undefined
@@ -1932,6 +2119,25 @@ async function codexParallelState($: $T, sess: Sess) {
   }
 }
 
+function formatCopsList(cops: readonly Cop[]): string {
+  if (cops.length === 0) return 'no insideman in use'
+  if (cops.length === 1) return `${LABEL[cops[0]!]} only`
+  if (cops.length === 2) return `${LABEL[cops[0]!]} and ${LABEL[cops[1]!]} both on`
+  return `${cops.slice(0, -1).map(c => LABEL[c]).join(', ')}, and ${LABEL[cops[cops.length - 1]!]} all on`
+}
+
+function formatModel(m: { model: string; effort: string }): string {
+  return m.effort ? `${m.model}, effort ${m.effort}` : m.model
+}
+
+function pendingSummary(st: Awaited<ReturnType<typeof threadBackendState>>): string {
+  const pendingNotes: string[] = []
+  if (st.parallelPending) pendingNotes.push(`switching to ${st.target ? 'on' : 'off'}`)
+  if (st.rulesPending) pendingNotes.push('updating reviewer rules')
+  if (!pendingNotes.length && st.handoff) pendingNotes.push(st.handoffReason === 'rules' ? 'rules update handoff in progress' : 'handoff in progress')
+  return `${st.effective ? 'on' : 'off'}${pendingNotes.length ? ` (${pendingNotes.join('; ')})` : ''}`
+}
+
 async function statusText($: $T, sess: Sess): Promise<string> {
   const m = sess.meta
   const state = (cop: Cop) =>
@@ -1939,30 +2145,33 @@ async function statusText($: $T, sess: Sess): Promise<string> {
       : sess.bridges[cop]?.alive ? (sess.bridges[cop]?.ready ? 'running' : 'starting')
       : S.crashes[cop] >= BRIDGE_CRASHES ? 'failed to start; retries on your next message' : 'not started (starts with the next activity)'
   const cops = activeCops(sess)
-  const which = cops.length === 2 ? 'Claude and Codex both on' : cops.length ? `${LABEL[cops[0]!]} only` : 'no insideman in use'
-  const lines = [`Main session ${m.mainId.slice(0, 8)} · ${which} (switch: /insideman use claude|codex|both) · ledger: ${sess.ledger.length} entries`]
+  const which = formatCopsList(cops)
+  const lines = [`Main session ${m.mainId.slice(0, 8)} · ${which} (switch: /insideman use claude|codex|agy|both|all) · ledger: ${sess.ledger.length} entries`]
   if (cops.includes('claude'))
-    lines.push(`Claude insideman ${m.insidemanId} · ${state('claude')} · ${modelOf(sess, 'claude').model}, effort ${modelOf(sess, 'claude').effort} · ${m.rounds} rounds · about $${m.costUsd.toFixed(2)} (list-price equivalent on a subscription)`)
+    lines.push(`Claude insideman ${m.insidemanId} · ${state('claude')} · ${formatModel(modelOf(sess, 'claude'))} · ${m.rounds} rounds · about $${m.costUsd.toFixed(2)} (list-price equivalent on a subscription)`)
   if (cops.includes('codex')) {
-    const c = lane(sess, 'codex') as CodexMeta
-    const parallel = await codexParallelState($, sess)
-    const pendingNotes: string[] = []
-    if (parallel.parallelPending) pendingNotes.push(`switching to ${parallel.target ? 'on' : 'off'}`)
-    if (parallel.rulesPending) pendingNotes.push('updating reviewer rules')
-    if (!pendingNotes.length && parallel.handoff) pendingNotes.push(parallel.handoffReason === 'rules' ? 'rules update handoff in progress' : 'handoff in progress')
-    const mode = `${parallel.effective ? 'on' : 'off'}${pendingNotes.length ? ` (${pendingNotes.join('; ')})` : ''}`
-    lines.push(`Codex insideman ${c.threadId || '(no thread yet)'} · ${state('codex')} · ${modelOf(sess, 'codex').model}, effort ${modelOf(sess, 'codex').effort} · parallel review ${mode} · ${c.rounds} rounds`)
+    const c = lane(sess, 'codex') as ThreadMeta
+    const parallel = await threadBackendState($, sess, 'codex')
+    lines.push(`Codex insideman ${c.threadId || '(no thread yet)'} · ${state('codex')} · ${formatModel(modelOf(sess, 'codex'))} · parallel review ${pendingSummary(parallel)} · ${c.rounds} rounds`)
   } else if (selected(sess).includes('codex')) {
     lines.push('Codex insideman: no working sandbox (bwrap, socat), so it cannot run. See install.sh')
   }
+  if (cops.includes('agy')) {
+    const a = lane(sess, 'agy') as ThreadMeta
+    const parallel = await threadBackendState($, sess, 'agy')
+    lines.push(`Antigravity insideman ${a.threadId || '(no conversation yet)'} · ${state('agy')} · ${formatModel(modelOf(sess, 'agy'))} · parallel review ${pendingSummary(parallel)} · ${a.rounds} rounds`)
+  } else if (selected(sess).includes('agy')) {
+    lines.push('Antigravity insideman: no working sandbox (bwrap, socat), so it cannot run. See install.sh')
+  }
+  const talkHint = cops.length > 1
+    ? `Talk to ${LABEL[cops[0]!]}: /insideman <words> · address one: ${cops.map(c => `/insideman ${c} <words>`).join(' · ')} · open a session: /insideman attach [${cops.join('|')}] · all commands: /insideman help`
+    : 'Talk to it: /insideman <words> · open its session: /insideman attach · all commands: /insideman help'
   lines.push(
     `Notes: ${sess.notes.length}, open: ${sess.notes.filter(isOpen).length}`,
     ...sess.notes.slice(-8).map(n => `  ${noteLine(n, cops.length > 1)}`),
     sess.goal ? `Goal [${sess.goal.status}]: ${short(sess.goal.condition, 200)}${sess.goal.reason ? `\n  Last verdict: ${short(sess.goal.reason, 200)}` : ''}` : 'Goal: none',
     `Records: ${sess.dir}`,
-    cops.length > 1
-      ? 'Talk to the Claude insideman: /insideman <words> or /insideman claude <words> · to the Codex insideman: /insideman codex <words> · open their sessions: /insideman attach [claude|codex] · all commands: /insideman help'
-      : 'Talk to it: /insideman <words> · open its session: /insideman attach · all commands: /insideman help',
+    talkHint,
   )
   if (S.lastError) lines.push(`Last error: ${short(S.lastError, 300)}`)
   return lines.join('\n')
@@ -1987,15 +2196,17 @@ async function runCommand($: $T, args: string): Promise<string> {
     S.bufferChars = 0
     S.finalOpen?.cap?.cancel()
     S.finalOpen = null
-    for (const cop of ['claude', 'codex'] as const) if (sess.bridges[cop]?.alive) await sendToBridge($, sess, cop, { type: 'stop' })
+    for (const cop of ALL_COPS) if (sess.bridges[cop]?.alive) await sendToBridge($, sess, cop, { type: 'stop' })
     updateStatus($)
     return 'insideman paused (this session). /insideman on resumes it.'
   }
   if (a === 'on') {
     S.disabled = false
-    S.crashes = { claude: 0, codex: 0 }
-    sess.blocked = { claude: false, codex: false }
-    if (codexOn(sess) && (await codexParallelState($, sess)).pending) await ensureBridge($, sess, 'codex')
+    S.crashes = perCop(() => 0)
+    sess.blocked = perCop(() => false)
+    for (const cop of THREAD_COPS) {
+      if (activeCops(sess).includes(cop) && (await threadBackendState($, sess, cop)).pending) await ensureBridge($, sess, cop)
+    }
     updateStatus($)
     return 'insideman resumed: watching again from now on.'
   }
@@ -2038,12 +2249,32 @@ async function runCommand($: $T, args: string): Promise<string> {
   if (mm) return modelCommand($, sess, (mm[1] ?? '').trim().split(/\s+/).filter(Boolean))
   const parallel = a.match(/^parallel(?:\s+([\s\S]*))?$/)
   if (parallel) return parallelCommand($, sess, (parallel[1] ?? '').trim())
-  const use = a.match(/^use\s+(claude|codex|both)$/)
+  const use = a.match(/^use\s+([\s\S]+)$/)
   if (use) {
-    const want: Cop[] = use[1] === 'both' ? ['claude', 'codex'] : [use[1] as Cop]
-    if (want.includes('codex') && S.tools) return 'This machine has no working sandbox (bwrap, socat). The Codex insideman reads files with its shell, so it cannot run here. Run install.sh first.'
+    const normalized = use[1]!.trim().toLowerCase().replace(/\s*,\s*/g, ',')
+    const rawParts = /\s/.test(normalized) ? [] : normalized.split(',').filter(Boolean)
+    const allowedTokens = new Set(['claude', 'codex', 'agy', 'both', 'all'])
+    if (!rawParts.length || rawParts.some(p => !allowedTokens.has(p))) {
+      return 'Usage: /insideman use claude|codex|agy|both|all (or a comma-separated subset such as codex,agy)'
+    }
+    const wantSet = new Set<Cop>()
+    for (const p of rawParts) {
+      if (p === 'both') { wantSet.add('claude'); wantSet.add('codex') }
+      else if (p === 'all') { for (const c of ALL_COPS) wantSet.add(c) }
+      else wantSet.add(p as Cop)
+    }
+    const want: Cop[] = ALL_COPS.filter(c => wantSet.has(c))
+    if (S.tools && (want.includes('codex') || want.includes('agy'))) {
+      const blockedNames = want.filter(c => c !== 'claude').map(c => LABEL[c]).join(' and ')
+      return `This machine has no working sandbox (bwrap, socat). The ${blockedNames} insideman cannot run here. Run install.sh first.`
+    }
     const before = activeCops(sess)
-    const name = (cs: readonly Cop[]) => (cs.length === 2 ? 'both the Claude and the Codex insidemen' : cs.length ? `the ${LABEL[cs[0]!]} insideman` : 'no insideman')
+    const name = (cs: readonly Cop[]) => {
+      if (cs.length === 0) return 'no insideman'
+      if (cs.length === 1) return `the ${LABEL[cs[0]!]} insideman`
+      if (cs.length === 2) return `both the ${LABEL[cs[0]!]} and ${LABEL[cs[1]!]} insidemen`
+      return `all three insidemen (${cs.slice(0, -1).map(c => LABEL[c]).join(', ')}, and ${LABEL[cs[cs.length - 1]!]})`
+    }
     if (before.length === want.length && want.every(c => before.includes(c))) return `This session already uses ${name(want)}.`
     sess.meta.insidemen = want
     for (const cop of before.filter(c => !want.includes(c))) {
@@ -2055,7 +2286,7 @@ async function runCommand($: $T, args: string): Promise<string> {
     for (const cop of want.filter(c => !before.includes(c))) {
       // switched on: it reads what it missed in the transcript first, and gets the whole ledger again (as at a start)
       const ln = lane(sess, cop)
-      const seen = cop === 'claude' ? sess.meta.started : !!(ln as CodexMeta).threadId
+      const seen = cop === 'claude' ? sess.meta.started : !!(ln as ThreadMeta).threadId
       if (seen) ln.missed = true
       else ln.catchUp = true
       delete ln.ledgerInConversation
@@ -2063,29 +2294,36 @@ async function runCommand($: $T, args: string): Promise<string> {
       sess.blocked[cop] = false
     }
     await saveMeta($, sess)
-    await refreshSystem($, sess) // the Claude insideman's prompt says whether a Codex insideman runs beside it
-    if (codexOn(sess) && !S.disabled && (await codexParallelState($, sess)).pending) await ensureBridge($, sess, 'codex')
+    await refreshSystem($, sess) // the Claude insideman's prompt says which peer insidemen run beside it
+    for (const cop of THREAD_COPS) {
+      if (activeCops(sess).includes(cop) && !S.disabled && (await threadBackendState($, sess, cop)).pending) await ensureBridge($, sess, cop)
+    }
     scheduleFlush($, true) // an insideman switched on starts now, not with the next activity
     updateStatus($)
-    const codexNote = want.includes('codex') ? ` (Codex: ${modelOf(sess, 'codex').model}, effort ${modelOf(sess, 'codex').effort})` : ''
-    return `This session now uses ${name(want)}${codexNote}. An insideman switched on reads the main session's records first, then watches on; one switched off keeps its session for when you switch back.`
+    const details = want
+      .filter(c => c !== 'claude')
+      .map(c => `${LABEL[c]}: ${formatModel(modelOf(sess, c))}`)
+    const extra = details.length ? ` (${details.join('; ')})` : ''
+    return `This session now uses ${name(want)}${extra}. An insideman switched on reads the main session's records first, then watches on; one switched off keeps its session for when you switch back.`
   }
-  if (a === 'attach' || a === 'attach codex' || a === 'attach claude') {
-    const cop: Cop = a === 'attach codex' ? 'codex' : a === 'attach claude' ? 'claude' : claudeOn(sess) ? 'claude' : 'codex'
-    if (!activeCops(sess).includes(cop)) return `This session does not use the ${LABEL[cop]} insideman (/insideman use ${cop} or both).`
+  const attachMatch = a.match(/^attach(?:\s+(claude|codex|agy))?$/)
+  if (attachMatch) {
+    const cops = activeCops(sess)
+    const cop: Cop = (attachMatch[1] as Cop | undefined) ?? cops[0] ?? 'codex'
+    if (!cops.includes(cop)) return `This session does not use the ${LABEL[cop]} insideman (/insideman use ${cop}, both, or all).`
     const attached = await attachedPid($, sess, cop)
     if (attached) return `The ${LABEL[cop]} insideman's session is already open in another terminal (process ${attached}).`
-    if (cop === 'codex') {
-      const parallel = await codexParallelState($, sess)
+    if (cop === 'codex' || cop === 'agy') {
+      const parallel = await threadBackendState($, sess, cop)
       if (parallel.pending) {
         if (!parallel.parallelPending && (parallel.rulesPending || parallel.handoffReason === 'rules')) {
-          return 'The Codex insideman is updating to the new reviewer rules. Wait for its handoff to finish, then attach again.'
+          return `The ${LABEL[cop]} insideman is updating to the new reviewer rules. Wait for its handoff to finish, then attach again.`
         }
-        return 'The Codex insideman is changing modes. Wait for its handoff to finish, then attach again.'
+        return `The ${LABEL[cop]} insideman is changing modes. Wait for its handoff to finish, then attach again.`
       }
     }
     const container = (own('INSIDEMAN_CONTAINER', await $.env.get('INSIDEMAN_CONTAINER'))) ?? '' // Claude Code inside a Docker container: its name
-    const args = `${sess.id} ${cop}` // named: a terminal elsewhere may default to the other one
+    const args = `${sess.id} ${cop}` // named: a terminal elsewhere may default to another backend
     const q = (v: string) => (/^[A-Za-z0-9_./:@%+=-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`) // a path may hold spaces
     const cmd = container
       ? `docker exec -it ${q(container)} ${q(`${S.root}/bin/insideman-attach`)} ${args}`
@@ -2095,13 +2333,12 @@ async function runCommand($: $T, args: string): Promise<string> {
   const m = a.match(/^remember\s+(?:--(global|project|session)\s+)?([\s\S]+)$/)
   if (!m) {
     if (S.disabled) return 'insideman is paused: /insideman on first.'
-    // `/insideman codex <words>` and `/insideman claude <words>` name the insideman; anything else goes to the one in use (the
-    // Claude one when both are)
-    const named = a.match(/^(claude|codex)\s+([\s\S]+)$/)
+    // `/insideman claude|codex|agy <words>` names the insideman; anything else goes to the first active one
+    const named = a.match(/^(claude|codex|agy)\s+([\s\S]+)$/)
     const cops = activeCops(sess)
-    if (!cops.length) return 'This session uses no insideman (/insideman use claude|codex|both).'
+    if (!cops.length) return 'This session uses no insideman (/insideman use claude|codex|agy|both|all).'
     const cop: Cop = named ? (named[1] as Cop) : cops[0]!
-    if (!cops.includes(cop)) return `This session does not use the ${LABEL[cop]} insideman (/insideman use ${cop} or both).`
+    if (!cops.includes(cop)) return `This session does not use the ${LABEL[cop]} insideman (/insideman use ${cop}, both, or all).`
     const said = named ? named[2]! : a
     const wide = said.match(/^--global\s+([\s\S]+)$/) // /insideman --global <words>: may be kept for every session
     const words = wide ? wide[1]! : said
@@ -2143,70 +2380,85 @@ async function otherBridgeOwner($: $T, sess: Sess, cop: Cop): Promise<string | n
   return alive.exitCode === 0 ? holder : null
 }
 
-async function parallelCommand($: $T, sess: Sess, arg: string): Promise<string> {
-  const usage = 'Usage: /insideman parallel on|off (or /insideman parallel to show the mode)'
-  const before = await codexParallelState($, sess)
-  const name = (enabled: boolean) => enabled ? 'on' : 'off'
-  if (!arg) {
-    const pendingNotes: string[] = []
-    if (before.parallelPending) pendingNotes.push(`switching to ${name(before.target)}`)
-    if (before.rulesPending) pendingNotes.push('updating reviewer rules')
-    if (!pendingNotes.length && before.handoff) pendingNotes.push(before.handoffReason === 'rules' ? 'rules update handoff in progress' : 'handoff in progress')
-    return `Codex parallel review ${name(before.effective)}${pendingNotes.length ? ` (${pendingNotes.join('; ')})` : ''}.\n${usage}`
-  }
-  if (arg !== 'on' && arg !== 'off') return usage
-  const holder = await otherBridgeOwner($, sess, 'codex')
-  if (holder) return `This session's Codex insideman is driven by another Claude Code window (process ${holder}): change it there.`
+async function setParallelFor($: $T, sess: Sess, cop: ThreadCop, arg: 'on' | 'off'): Promise<string> {
+  const label = LABEL[cop]
+  const before = await threadBackendState($, sess, cop)
+  const holder = await otherBridgeOwner($, sess, cop)
+  if (holder) return `This session's ${label} insideman is driven by another Claude Code window (process ${holder}): change it there.`
   const enabled = arg === 'on'
-  await writeJson($, `${copDir(sess, 'codex')}/parallel.json`, { enabled })
-  const after = await codexParallelState($, sess)
-  const bridgeAlive = !!sess.bridges.codex?.alive
+  await writeJson($, `${copDir(sess, cop)}/parallel.json`, { enabled })
+  const after = await threadBackendState($, sess, cop)
+  const isOn = activeCops(sess).includes(cop)
+  const bridgeAlive = !!sess.bridges[cop]?.alive
   const needsBridge = before.pending || after.pending || (bridgeAlive && before.target !== enabled)
   if (needsBridge) {
-    S.crashes.codex = 0
-    S.settingsAt.codex = Date.now()
-    sess.blocked.codex = false
-    if (codexOn(sess) && !S.disabled) {
-      await writeSystemCodex($, sess)
+    S.crashes[cop] = 0
+    S.settingsAt[cop] = Date.now()
+    sess.blocked[cop] = false
+    if (isOn && !S.disabled) {
+      if (cop === 'codex') await writeSystemCodex($, sess)
+      else await writeSystemAgy($, sess)
       // The choice survives a crash in parallel.json. This control wakes the bridge (also after attach exits)
-      // and allows a repeated request to retry without creating another thread if the requested mode is current.
-      await sendToBridge($, sess, 'codex', { type: 'parallel' })
-      await ensureBridge($, sess, 'codex')
+      // and allows a repeated request to retry without creating another thread/conversation if the mode is current.
+      await sendToBridge($, sess, cop, { type: 'parallel' })
+      await ensureBridge($, sess, cop)
       scheduleFlush($, true)
     }
   }
-  if (!codexOn(sess)) return `Codex parallel review ${arg} for this session. It applies when you use the Codex insideman.`
-  if (S.disabled) return `Codex parallel review ${arg} requested. The insideman is paused; /insideman on resumes it.`
-  if (!after.existing) return `Codex parallel review ${arg} for this session. Its first reviewer uses this mode.`
+  if (!isOn) return `${label} parallel review ${arg} for this session. It applies when you use the ${label} insideman.`
+  if (S.disabled) return `${label} parallel review ${arg} requested. The insideman is paused; /insideman on resumes it.`
+  if (!after.existing) return `${label} parallel review ${arg} for this session. Its first reviewer uses this mode.`
   if (!after.parallelPending && !after.handoff) {
     const modeMsg = before.parallelPending && enabled === before.effective ? '. The pending mode change was cancelled' : ' (no change)'
     return after.rulesPending
-      ? `Codex parallel review ${arg}${modeMsg}. A reviewer rules update is still pending.`
-      : `Codex parallel review ${arg}${modeMsg}.`
+      ? `${label} parallel review ${arg}${modeMsg}. A reviewer rules update is still pending.`
+      : `${label} parallel review ${arg}${modeMsg}.`
   }
-  if (after.handoff && !after.parallelPending) return `Codex parallel review ${arg}. The new reviewer is receiving its handoff context; no additional replacement was requested.`
-  if (await attachedPid($, sess, 'codex')) return `Codex parallel review ${arg} requested. It changes after you leave the attached reviewer.`
-  return `Codex parallel review ${arg} requested. The reviewer finishes its current turn, then a new reviewer thread takes over this Claude session. Its notes, instructions and queued activity are kept. Check /insideman for the effective mode.`
+  if (after.handoff && !after.parallelPending) return `${label} parallel review ${arg}. The new reviewer is receiving its handoff context; no additional replacement was requested.`
+  if (await attachedPid($, sess, cop)) return `${label} parallel review ${arg} requested. It changes after you leave the attached reviewer.`
+  const unit = cop === 'codex' ? 'thread' : 'conversation'
+  return `${label} parallel review ${arg} requested. The reviewer finishes its current turn, then a new reviewer ${unit} takes over this Claude session. Its notes, instructions and queued activity are kept. Check /insideman for the effective mode.`
+}
+
+async function parallelCommand($: $T, sess: Sess, arg: string): Promise<string> {
+  const usage = 'Usage: /insideman parallel [codex|agy] on|off (or /insideman parallel [codex|agy] to show the mode)'
+  const toks = arg.split(/\s+/).filter(Boolean).map(t => t.toLowerCase())
+  let explicit: ThreadCop | null = null
+  if (toks[0] === 'codex' || toks[0] === 'agy') explicit = toks.shift() as ThreadCop
+  const activeThreadCops = activeCops(sess).filter((c): c is ThreadCop => c === 'codex' || c === 'agy')
+  const targets: ThreadCop[] = explicit ? [explicit] : activeThreadCops.length ? activeThreadCops : ['codex']
+  if (!toks.length) {
+    const rows: string[] = []
+    for (const cop of targets) {
+      const st = await threadBackendState($, sess, cop)
+      rows.push(`${LABEL[cop]} parallel review ${pendingSummary(st)}.`)
+    }
+    return `${rows.join('\n')}\n${usage}`
+  }
+  if (toks.length !== 1 || (toks[0] !== 'on' && toks[0] !== 'off')) return usage
+  const mode = toks[0] as 'on' | 'off'
+  const out: string[] = []
+  for (const cop of targets) out.push(await setParallelFor($, sess, cop, mode))
+  return out.join('\n')
 }
 
 /**
- * /insideman model [claude|codex] [<model>] [<effort>] | default: shows or sets an insideman's model and effort for this
- * session. A running insideman restarts on them after its current turn, in the same session (Claude: --resume; Codex:
- * thread/resume), with the next activity.
+ * /insideman model [claude|codex|agy] [<model>] [<effort>] | default: shows or sets an insideman's model and effort for this
+ * session. A running insideman restarts on them after its current turn, in the same session, with the next activity.
  */
 async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> {
   await refreshModels($, sess)
   const cops = activeCops(sess)
   const show = (c: Cop) => {
     const m = modelOf(sess, c)
-    return `${LABEL[c]} insideman: ${m.model}, effort ${m.effort}${m.chosen.model || m.chosen.effort ? ' (set for this session)' : ' (default)'}`
+    return `${LABEL[c]} insideman: ${formatModel(m)}${m.chosen.model || m.chosen.effort ? ' (set for this session)' : ' (default)'}`
   }
-  const usage = 'Usage: /insideman model [claude|codex] [<model>] [<effort>], or /insideman model [claude|codex] default to go back to the defaults'
+  const usage = 'Usage: /insideman model [claude|codex|agy] [<model>] [<effort>], or /insideman model [claude|codex|agy] default to go back to the defaults'
   let cop: Cop | null = null
-  if (toks[0] === 'claude' || toks[0] === 'codex') cop = toks.shift() as Cop
+  if (toks[0] === 'claude' || toks[0] === 'codex' || toks[0] === 'agy') cop = toks.shift() as Cop
   if (!toks.length) return [...(cop ? [cop] : cops.length ? cops : S.defaultCops)].map(show).join('\n') + `\n${usage}`
   if (!cop) {
-    if (cops.length !== 1) return `Both insidemen are on: say which one, e.g. /insideman model codex gpt-6.2-astra high.\n${usage}`
+    if (cops.length !== 1) return `Multiple insidemen are on: say which one, e.g. /insideman model agy gemini-4-neon xhigh.\n${usage}`
     cop = cops[0]!
   }
   const next: { model?: string; effort?: string } = { ...(sess.meta.models?.[cop] ?? {}) }
@@ -2215,18 +2467,28 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
     delete next.effort
   } else {
     if (toks.length > 2) return usage
-    // the effort words any insideman takes, Codex's own per model included (the account's cache, where there is one)
-    const known = cop === 'codex' ? await codexModels($) : null
-    const words = new Set([...EFFORTS.claude, ...EFFORTS.codex, ...[...(known?.values() ?? [])].flat()])
+    // the effort words any insideman takes, Codex's and Antigravity's per-model lists included
+    const known = cop === 'codex' ? await codexModels($) : cop === 'agy' ? await agyModels($) : null
+    const words = new Set([...EFFORTS.claude, ...EFFORTS.codex, ...EFFORTS.agy, ...[...(known?.values() ?? [])].flat()])
     const efforts = toks.filter(t => words.has(t.toLowerCase()))
     if (efforts.length > 1) return `"${efforts.join('", "')}" are all efforts: give one at most. ${usage}`
     const effortTok = efforts[0]
-    const others = toks.filter(t => t !== effortTok)
-    if (others.length > 1) return `Only one of "${others.join('", "')}" can be a model; the other must be an effort (${EFFORTS[cop].join(', ')}). ${usage}`
-    const modelTok = others[0]
+    const othersTok = toks.filter(t => t !== effortTok)
+    if (othersTok.length > 1) return `Only one of "${othersTok.join('", "')}" can be a model; the other must be an effort (${EFFORTS[cop].join(', ')}). ${usage}`
+    const modelTok = othersTok[0]
     if (modelTok !== undefined) {
       if (!/^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,255}$/.test(modelTok)) return `Cannot read "${modelTok}". ${usage}` // Bedrock ARNs, Vertex @ names
-      next.model = modelTok
+      if (cop === 'agy' && !modelTok.toLowerCase().startsWith('gemini-pro-orchestrator')) {
+        const suffixed = modelTok.match(AGY_EFFORT_SUFFIX)
+        if (suffixed) {
+          next.model = suffixed[1]!
+          if (effortTok === undefined) next.effort = suffixed[2]!.toLowerCase()
+        } else {
+          next.model = modelTok
+        }
+      } else {
+        next.model = modelTok
+      }
     }
     if (effortTok !== undefined) next.effort = effortTok.toLowerCase()
     if (cop === 'claude' && next.effort && !EFFORTS.claude.includes(next.effort)) return `The Claude insideman's effort must be one of ${EFFORTS.claude.join(', ')}.`
@@ -2237,6 +2499,19 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
       if (known && !levels) return `Codex has no model "${model}" (available: ${[...known.keys()].join(', ')}).`
       const effort = next.effort ?? modelOf(sess, 'codex').effort
       if (levels?.length && !levels.includes(effort)) return `The effort for ${model} must be one of ${levels.join(', ')}.`
+    }
+    if (cop === 'agy') {
+      const model = next.model ?? modelOf(sess, 'agy').model
+      const knownLevels = known ? known.get(model) : undefined
+      if (known && knownLevels === undefined) return `Antigravity has no model "${model}" (available: ${[...known.keys()].join(', ')}).`
+      const levels = model.toLowerCase().startsWith('gemini-pro-orchestrator') ? [] : (knownLevels ?? EFFORTS.agy)
+      if (levels.length === 0) {
+        if (effortTok !== undefined) return `${model} does not take a reasoning effort.`
+        delete next.effort
+      } else {
+        const effort = next.effort ?? modelOf(sess, 'agy').effort
+        if (effort && !levels.includes(effort)) return `The effort for ${model} must be one of ${levels.join(', ')}.`
+      }
     }
   }
   // another live Claude Code process on this session drives this insideman (its bridge holds the lock): a change here
@@ -2264,11 +2539,11 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
     scheduleFlush($, true) // activity held back while it could not run goes out now (and starts it)
   }
   updateStatus($)
-  return `${show(cop)}. ${cops.includes(cop) ? 'It restarts on the new settings once its current turn is done, in the same conversation.' : `This session does not use it now (/insideman use ${cop} or both).`}`
+  return `${show(cop)}. ${cops.includes(cop) ? 'It restarts on the new settings once its current turn is done, in the same conversation.' : `This session does not use it now (/insideman use ${cop}, both, or all).`}`
 }
 
 const USAGE =
-  'Usage: /insideman [--global] <words> (straight to the insideman; the main agent does not see it; a standing instruction in it may be kept for this project, or for every session with --global) | status | list | remember [--global|--session] <standing instruction> | forget <id> | goal <condition>|clear | attach [claude|codex] | off | on | use claude|codex|both (which insideman this session uses) | parallel [on|off] (Codex subagents in this session) | model [claude|codex] [<model>] [<effort>]|default (the model and effort for this session) | claude <words> / codex <words> (which one to talk to)'
+  'Usage: /insideman [--global] <words> (straight to the insideman; the main agent does not see it; a standing instruction in it may be kept for this project, or for every session with --global) | status | list | remember [--global|--session] <standing instruction> | forget <id> | goal <condition>|clear | attach [claude|codex|agy] | off | on | use claude|codex|agy|both|all (which insideman this session uses) | parallel [codex|agy] [on|off] (Codex/Antigravity subagents in this session) | model [claude|codex|agy] [<model>] [<effort>]|default (the model and effort for this session) | claude <words> / codex <words> / agy <words> (which one to talk to)'
 
 function composeDirect(text: string): string {
   return `# From the user, directly to you\n\nThe user wrote this to you through /insideman. The main agent does not see it. Answer with reply_to_user.\n\n${text}`
@@ -2337,7 +2612,7 @@ export const register: Register = on => {
       const command = {
         name: COMMAND,
         description: 'Talk to your insideman, or manage it: status, standing instructions, goal, attach',
-        argumentHint: '[[--global] <message> | status | list | remember <instruction> | forget <id> | goal <condition> | attach | parallel on|off | off | on | help]',
+        argumentHint: '[[--global] <message> | status | list | remember <instruction> | forget <id> | goal <condition> | use claude|codex|agy|both|all | attach | parallel [codex|agy] on|off | off | on | help]',
       }
       // an alias another command holds refuses the whole registration: then /insideman alone
       await $.command
@@ -2352,7 +2627,7 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     const s = S.cur
     S.cur = null
-    for (const cop of ['claude', 'codex'] as const) if (s?.bridges[cop]?.alive) enqueue(() => sendToBridge($, s, cop, { type: 'stop' }))
+    for (const cop of ALL_COPS) if (s?.bridges[cop]?.alive) enqueue(() => sendToBridge($, s, cop, { type: 'stop' }))
     return next(e)
   })
 
@@ -2522,7 +2797,7 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const r = await next(e)
     if (!S.active || !S.protocol) return r
-    const text = S.cur && codexOn(S.cur) ? protocolWithCodex(S.protocol, claudeOn(S.cur)) : S.protocol
+    const text = S.cur ? protocolForBackends(S.protocol, activeCops(S.cur)) : S.protocol
     return { ...r, sections: [...r.sections, { id: `${PLUGIN}:protocol`, text, scope: 'session' as const }] }
   })
 

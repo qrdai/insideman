@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keeps one insideman session alive and connects it to the mod.
 
-    bridge.py <session-dir> <insideman-session-id> <new|resume> <main-cwd> <owner> [claude|codex]
+    bridge.py <session-dir> <insideman-session-id> <new|resume> <main-cwd> <owner> [claude|codex|agy]
 
 - Backend claude (the default): runs the insideman as a long-lived `claude -p --input-format stream-json` process
   (through insideman-run.sh with INSIDEMAN_STREAM=1) and keeps its stdin open. Its records are in
@@ -10,6 +10,10 @@
   session, kept in <session-dir>/state/codex/thread.json; its records are in <session-dir>/state/codex/. A message
   while the thread is idle starts a turn (turn/start); one while a turn runs joins it (turn/steer). The insideman-id
   argument is not used (the literal `codex`).
+- Backend agy: runs `agy --input-format stream-json --output-format stream-json` (bin/agy_insideman.py has its
+  settings) with one conversation per main session, kept in <session-dir>/state/agy/thread.json; its records are in
+  <session-dir>/state/agy/. Turns run sequentially: while a turn is busy, pending inbox activity waits and coalesces
+  into the next turn once `result` arrives. The insideman-id argument is not used (the literal `agy`).
 - The mod cannot write to this process's stdin (its spawn closes it), so the mod drops messages as JSON files in
   <state>/inbox/, named <ms>-<seq>-<owner>.json, where owner is the main Claude Code process's pid.
   Each holds {"type": "activity", "text": ...}, {"type": "restart"} or {"type": "stop"}. They are taken in name
@@ -36,12 +40,26 @@ import sys
 import threading
 import time
 
-NOTE_TOOLS = {"mcp__notes__send_note": "send_note", "mcp__notes__retract_note": "retract_note",
-              "mcp__notes__resolve_note": "resolve_note", "mcp__notes__final_review_done": "final_review_done",
-              "mcp__notes__reply_to_user": "reply_to_user", "mcp__notes__remember_instruction": "remember_instruction"}
+NOTE_TOOLS = {
+    "mcp__notes__send_note": "send_note",
+    "mcp__notes__retract_note": "retract_note",
+    "mcp__notes__resolve_note": "resolve_note",
+    "mcp__notes__final_review_done": "final_review_done",
+    "mcp__notes__reply_to_user": "reply_to_user",
+    "mcp__notes__remember_instruction": "remember_instruction",
+    "mcp_notes_send_note": "send_note",
+    "mcp_notes_retract_note": "retract_note",
+    "mcp_notes_resolve_note": "resolve_note",
+    "mcp_notes_final_review_done": "final_review_done",
+    "mcp_notes_reply_to_user": "reply_to_user",
+    "mcp_notes_remember_instruction": "remember_instruction",
+}
+NOTE_TOOL_NAMES = frozenset(NOTE_TOOLS.values())
 MAX_START_FAILURES = 5  # in a row: the bridge gives up and reports it
 RESTART_WAIT_S = 900  # a restart (new prompt or model) lets the insideman finish what it took in, a final review included
 HANDOFF_ACK_RETRY_S = 10  # time for the mod's serialized event handler to write the context snapshot
+AGY_START_TIMEOUT_DEFAULT = 60.0  # seconds to wait for agy `init` before terminating a hung startup
+AGY_TURN_TIMEOUT_DEFAULT = 900.0  # seconds of silence during an active agy turn before terminating to recover
 
 out_lock = threading.RLock()
 mod_dead = threading.Event()
@@ -106,6 +124,10 @@ def pid_alive(pid):
 
 
 class Insideman:
+    has_handoff = False
+    backend_name = "claude"
+    sequential = False
+
     def __init__(self, sess_dir, state, insideman_id, mode, main_cwd, lock_fd, sent_dir, inbox):
         self.sess_dir, self.state, self.insideman_id, self.mode, self.main_cwd = sess_dir, state, insideman_id, mode, main_cwd
         self.lock_fd, self.sent_dir, self.inbox = lock_fd, sent_dir, inbox
@@ -333,6 +355,10 @@ class CodexInsideman:
     write_status reads. Calls to the app-server are answered by id; the reader thread hands each answer to the call
     waiting for it. Server requests (approvals, questions) are declined: nobody answers for the insideman, and its note
     tools need no approval (bin/codex_insideman.py sets default_tools_approval_mode)."""
+
+    has_handoff = True
+    backend_name = "codex"
+    sequential = False
 
     def __init__(self, sess_dir, state, main_cwd, lock_fd, sent_dir, inbox):
         import codex_insideman  # beside this file
@@ -653,7 +679,7 @@ class CodexInsideman:
                         args = {}
                 name = item.get("tool")
                 args = args if isinstance(args, dict) else {}
-                if name in NOTE_TOOLS.values():
+                if name in NOTE_TOOL_NAMES:
                     emit("tool", name=name, input=args)
             elif kind == "contextCompaction":
                 emit("compacted")
@@ -811,9 +837,660 @@ class CodexInsideman:
                 self.proc.wait(timeout=10)
 
 
+class AgyInsideman:
+    """The insideman as a long-lived Antigravity CLI (`agy`) `stream-json` process over stdio.
+
+    `agy --input-format stream-json --output-format stream-json` emits an `init` event immediately at startup
+    (carrying `conversation_id`), then processes user messages sequentially (`{"event": "user", "message": {"content": ...}}`),
+    emitting `step_update` and `result` events for each turn. Unlike Codex, there is no mid-turn steering: while
+    `self.busy` is True, `send` / `send_batch` returns False so pending inbox activity stays queued and coalesces into
+    the next turn once `result` arrives.
+
+    Like Codex, `agy` freezes custom agent instructions and tool lists on conversation resume, so parallel-mode
+    switches and base-rules hash changes roll over to a fresh conversation using the same durable handoff protocol.
+    """
+
+    has_handoff = True
+    backend_name = "agy"
+    sequential = True
+
+    def __init__(self, sess_dir, state, main_cwd, lock_fd, sent_dir, inbox):
+        import agy_insideman  # beside this file
+        self.cc = agy_insideman
+        self.parallel_review = self.cc.parallel_review(sess_dir)
+        initial_record = self.cc.thread_record(sess_dir)
+        self.awaiting_handoff = bool(initial_record.get("handoffPending"))
+        self.handoff_token = None
+        self.handoff_prior = None
+        self.handoff_reason = initial_record.get("handoffReason") if self.awaiting_handoff else None
+        self.handoff_at = 0.0
+        self.handoff_requests = 0
+        self.sess_dir, self.state, self.main_cwd = sess_dir, state, main_cwd
+        self.lock_fd, self.sent_dir, self.inbox = lock_fd, sent_dir, inbox
+        prof = os.environ.get("INSIDEMAN_PROFILE") or ""
+        self.profile_json = os.path.join(prof, "profile.json") if prof and os.path.isfile(os.path.join(prof, "profile.json")) else ""
+        self.proc = None
+        self.busy = False
+        self.ready = False
+        self.thread_id = None
+        self.last_output = time.time()
+        self.start_failures = 0
+        self.retry_at = 0.0
+        self.sent = []  # (path in sent/, turn_id)
+        self.unprocessed = []  # turn_ids written and not yet seen through to `result`
+        self.turn_seq = 0
+        self.active_turn = None
+        self.state_lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.started_at = 0.0
+        self.last_write_at = 0.0
+        self.last_result_at = 0.0
+        self.tokens = None
+        self.last_prompt_tokens = 0
+        self.compacted_this_turn = False
+        self.emitted_steps = set()
+        self.gen = 0
+        self._force_new = False
+        self.env_model = {k: os.environ[k] for k in ("INSIDEMAN_AGY_MODEL", "INSIDEMAN_AGY_EFFORT") if k in os.environ}
+
+    def thread_file(self):
+        return os.path.join(self.state, "thread.json")
+
+    def tool_calls_dir(self):
+        return os.path.join(self.state, "tool-calls")
+
+    def _clear_stale_tool_calls(self):
+        d = self.tool_calls_dir()
+        try:
+            names = os.listdir(d)
+        except FileNotFoundError:
+            return
+        for name in names:
+            if name.endswith((".json", ".tmp")):
+                try:
+                    os.remove(os.path.join(d, name))
+                except OSError:
+                    pass
+
+    def _pop_spooled_tool_call(self, tool_name):
+        """Pop the earliest matching untruncated MCP argument payload spooled by notes_mcp.py."""
+        d = self.tool_calls_dir()
+        try:
+            names = sorted(n for n in os.listdir(d) if n.endswith(".json") and not n.startswith("."))
+        except FileNotFoundError:
+            return None
+        for name in names:
+            path = os.path.join(d, name)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("name") == tool_name and isinstance(data.get("input"), dict):
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                return data["input"]
+        return None
+
+    @staticmethod
+    def _timeout_env(var, default):
+        raw = os.environ.get(var)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            val = float(raw.strip())
+            return val if val >= 0 else default
+        except ValueError:
+            return default
+
+    def check_timeouts(self):
+        """Terminate a hung startup (no `init`) or silent active turn so on_exit requeues messages."""
+        with self.state_lock:
+            proc = self.proc
+            ready = self.ready
+            busy = self.busy
+            started_at = self.started_at
+            last_activity = max(self.last_output, self.last_write_at)
+        if proc is None or proc.poll() is not None or getattr(proc, "_timed_out", False):
+            return False
+        now = time.time()
+        start_timeout = self._timeout_env("INSIDEMAN_AGY_START_TIMEOUT", AGY_START_TIMEOUT_DEFAULT)
+        turn_timeout = self._timeout_env("INSIDEMAN_AGY_TURN_TIMEOUT", AGY_TURN_TIMEOUT_DEFAULT)
+        reason = None
+        if not ready and start_timeout > 0 and started_at > 0 and now - started_at > start_timeout:
+            reason = f"agy: timed out waiting for init after {int(start_timeout)}s; terminating"
+        elif ready and busy and turn_timeout > 0 and last_activity > 0 and now - last_activity > turn_timeout:
+            reason = f"agy: turn silent for {int(turn_timeout)}s; terminating to recover"
+        if not reason:
+            return False
+        proc._timed_out = True
+        emit("log", text=reason)
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        except OSError:
+            pass
+        return True
+
+    def switch_pending(self):
+        target = self.cc.target_parallel_review(self.sess_dir)
+        return (
+            target != self.parallel_review
+            or target != self.cc.parallel_review(self.sess_dir)
+            or self.cc.rules_switch_pending(self.sess_dir)
+        )
+
+    def write_thread_record(self, record):
+        tmp = self.thread_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        os.replace(tmp, self.thread_file())
+
+    def announce_ready(self, new=False, fallback=False):
+        extra = {}
+        if self.awaiting_handoff:
+            self.handoff_token = secrets.token_hex(16)
+            self.handoff_at = time.time()
+            self.handoff_requests += 1
+            extra = {"handoff": self.handoff_prior, "handoffToken": self.handoff_token}
+            if self.handoff_reason:
+                extra["handoffReason"] = self.handoff_reason
+        emit("ready", session_id=self.thread_id, new=new, fallback=fallback, parallel_review=self.parallel_review, **extra)
+
+    def accepts_handoff(self, msg):
+        return (
+            self.awaiting_handoff
+            and self.handoff_token
+            and msg.get("type") == "handoff"
+            and msg.get("threadId") == self.thread_id
+            and msg.get("handoffToken") == self.handoff_token
+        )
+
+    def _record_start_failure(self, log_text):
+        with self.state_lock:
+            self.proc = None
+            self.ready = self.busy = False
+            self.active_turn = self.thread_id = None
+        self.start_failures += 1
+        self.retry_at = time.time() + min(300, 5 * 2 ** self.start_failures)
+        emit("log", text="agy: " + log_text)
+        emit("exit", code=None, ready=False)
+
+    def start(self):
+        self.parallel_review = self.cc.target_parallel_review(self.sess_dir)
+        chosen = chosen_model(self.state)
+        for key, var in (("model", "INSIDEMAN_AGY_MODEL"), ("effort", "INSIDEMAN_AGY_EFFORT")):
+            if key in chosen:
+                os.environ[var] = chosen[key]
+            elif var in self.env_model:
+                os.environ[var] = self.env_model[var]
+            else:
+                os.environ.pop(var, None)
+
+        record = self.cc.thread_record(self.sess_dir)
+        tid = record.get("threadId")
+        target_hash = self.cc.target_rules_hash(self.sess_dir)
+        handoff = record.get("previousThreadId") if record.get("handoffPending") else None
+        handoff_reason = record.get("handoffReason") if record.get("handoffPending") else None
+        if record.get("handoffPending") and (not isinstance(handoff, str) or not handoff):
+            return self._record_start_failure("conversation resume has a pending handoff without a previous conversation id")
+
+        parallel_changed = bool(tid and (record.get("parallelReview") is True) != self.parallel_review)
+        rules_changed = bool(tid and target_hash and record.get("rulesHash") != target_hash)
+        if parallel_changed or rules_changed:
+            handoff, tid = handoff or tid, None
+            handoff_reason = "parallel" if parallel_changed else "rules"
+
+        fallback = False
+        if self._force_new:
+            tid, fallback, self._force_new = None, True, False
+
+        try:
+            self.cc.write_workspace_config(self.sess_dir, self.main_cwd, self.profile_json, parallel=self.parallel_review)
+        except FileNotFoundError:
+            return self._record_start_failure("no system.md for the Antigravity insideman")
+        except (RuntimeError, OSError, ValueError) as e:
+            return self._record_start_failure(f"workspace config failed: {e}")
+
+        self._clear_stale_tool_calls()
+
+        work = self.cc.work_dir(self.sess_dir)
+        os.makedirs(work, exist_ok=True)
+        with self.state_lock:
+            self.gen += 1
+            self.requeue_locked()
+        argv = self.cc.stream_argv(self.sess_dir, thread_id=tid)
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                cwd=work,
+                env=self.cc.env(),
+                pass_fds=[self.lock_fd],
+            )
+        except OSError as e:
+            return self._record_start_failure(f"could not run {self.cc.agy_bin()}: {e}")
+
+        proc._launch_ctx = {
+            "tid": tid,
+            "new": not tid,
+            "fallback": fallback,
+            "handoff": handoff,
+            "handoff_reason": handoff_reason,
+            "target_hash": target_hash,
+            "parallel_review": self.parallel_review,
+        }
+        proc._stderr_tail = []
+        proc._init_error = ""
+        with self.state_lock:
+            self.proc = proc
+            self.ready = False
+            self.busy = False
+            self.thread_id = None
+            self.active_turn = None
+            self.handoff_token = None
+            self.last_write_at = self.last_result_at = 0.0
+            self.unprocessed = []
+            self.emitted_steps = set()
+            self.last_prompt_tokens = 0
+            self.compacted_this_turn = False
+            self.started_at = time.time()
+        t_out = threading.Thread(target=self.read_stdout, args=(self.proc,), daemon=True)
+        t_err = threading.Thread(target=self.read_stderr, args=(self.proc,), daemon=True)
+        self.proc._readers = (t_out, t_err)
+        self.proc._err_reader = t_err
+        t_out.start()
+        t_err.start()
+
+    def read_stderr(self, proc):
+        tail = []
+        try:
+            for line in proc.stderr:
+                tail = (tail + [line.rstrip()])[-20:]
+                proc._stderr_tail = tail
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        proc.wait()
+        if tail and proc.returncode not in (0, None):
+            emit("log", text="agy stderr: " + " | ".join(tail)[-1500:])
+
+    def _handle_init(self, proc, d):
+        ctx = getattr(proc, "_launch_ctx", {})
+        init_payload = d.get("init") if isinstance(d.get("init"), dict) else {}
+        cid = d.get("conversation_id") or init_payload.get("conversation_id") or ctx.get("tid")
+        if not isinstance(cid, str) or not cid:
+            emit("log", text="agy: init event missing conversation_id")
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return
+        if ctx.get("new"):
+            if (
+                self.cc.target_parallel_review(self.sess_dir) != ctx.get("parallel_review")
+                or self.cc.target_rules_hash(self.sess_dir) != ctx.get("target_hash")
+            ):
+                proc.planned = True
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                return
+            record = {"threadId": cid, "at": time.time(), "parallelReview": bool(ctx.get("parallel_review"))}
+            if ctx.get("target_hash"):
+                record["rulesHash"] = ctx["target_hash"]
+            if ctx.get("handoff"):
+                record["previousThreadId"] = ctx["handoff"]
+                record["handoffPending"] = True
+                if ctx.get("handoff_reason"):
+                    record["handoffReason"] = ctx["handoff_reason"]
+            try:
+                self.write_thread_record(record)
+            except OSError as e:
+                emit("log", text=f"agy: init could not record conversation id: {e}")
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return
+        with self.state_lock:
+            if proc is not self.proc:
+                return
+            self.thread_id = cid
+            self.awaiting_handoff = bool(ctx.get("handoff"))
+            self.handoff_prior = ctx.get("handoff")
+            self.handoff_reason = ctx.get("handoff_reason") if ctx.get("handoff") else None
+            self.handoff_requests = 0
+            self.ready = True
+        self.announce_ready(new=bool(ctx.get("new")), fallback=bool(ctx.get("fallback")))
+
+    def _handle_step_update(self, d):
+        su = d.get("step_update") if isinstance(d.get("step_update"), dict) else d
+        cid = su.get("conversation_id") or d.get("conversation_id")
+        if not self.thread_id or cid != self.thread_id:
+            return
+        step_type = su.get("step_type")
+        state = su.get("state")
+        step_index = su.get("step_index")
+        step_key = (cid, step_index, step_type) if step_index is not None else None
+        if step_type == "tool":
+            if state != "DONE":
+                return
+            tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+            if tool_info.get("error"):
+                return
+            if step_key is not None:
+                if step_key in self.emitted_steps:
+                    return
+                self.emitted_steps.add(step_key)
+            raw_name = su.get("tool_name") or tool_info.get("name") or ""
+            mapped = NOTE_TOOLS.get(raw_name)
+            if mapped:
+                args = self._pop_spooled_tool_call(mapped)
+                if args is None:
+                    args = tool_info.get("parameters")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    args = args if isinstance(args, dict) else {}
+                emit("tool", name=mapped, input=args)
+        elif step_type == "checkpoint" and state in ("DONE", None):
+            if step_key is not None:
+                if step_key in self.emitted_steps:
+                    return
+                self.emitted_steps.add(step_key)
+            self.compacted_this_turn = True
+            emit("compacted")
+        elif step_type == "agent_response" and state == "DONE":
+            usage = su.get("usage") if isinstance(su.get("usage"), dict) else {}
+            inp = usage.get("input_tokens")
+            cache_read = usage.get("cache_read_tokens") or 0
+            if isinstance(inp, int) and inp >= 0 and isinstance(cache_read, int) and cache_read >= 0:
+                prompt_tokens = inp + cache_read
+                if prompt_tokens > 0:
+                    if self.last_prompt_tokens >= 20000 and prompt_tokens < self.last_prompt_tokens * 0.5 and not self.compacted_this_turn:
+                        self.compacted_this_turn = True
+                        emit("compacted")
+                    self.last_prompt_tokens = prompt_tokens
+
+    def _handle_result(self, proc, d):
+        res = d.get("result") if isinstance(d.get("result"), dict) else d
+        status = res.get("status")
+        usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+        if usage.get("total_tokens") is not None:
+            self.tokens = usage.get("total_tokens")
+        is_error = (status not in (None, "SUCCESS", "completed")) or bool(res.get("error"))
+        now = time.time()
+        with self.state_lock:
+            if proc is not self.proc:
+                return
+            if not self.ready:
+                err_msg = str(res.get("error") or status or "pre-init error")
+                proc._init_error = err_msg
+                emit("log", text=f"agy: init failed: {err_msg}")
+                return
+            turn_id = self.active_turn
+            self.active_turn = None
+            self.busy = False
+            self.compacted_this_turn = False
+            self.last_result_at = now
+            if not self.awaiting_handoff and not is_error:
+                self.start_failures = 0
+        self.confirm(turn_id, failed=is_error)
+        write_status(self.state, self)
+        emit(
+            "turn_end",
+            cost=None,
+            is_error=is_error,
+            subtype=status or ("ERROR" if is_error else "SUCCESS"),
+            tokens=self.tokens,
+        )
+
+    def read_stdout(self, proc):
+        try:
+            for line in proc.stdout:
+                if proc is not self.proc:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                self.last_output = time.time()
+                ev = d.get("event")
+                if ev == "init":
+                    self._handle_init(proc, d)
+                elif ev == "step_update":
+                    self._handle_step_update(d)
+                elif ev == "result":
+                    self._handle_result(proc, d)
+                elif ev == "error":
+                    err_text = d.get("error") or d.get("message") or json.dumps(d)[:500]
+                    if not self.ready:
+                        proc._init_error = str(err_text)
+                    emit("log", text=f"agy error: {err_text}")
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        code = proc.wait()
+        try:
+            with self.write_lock:
+                proc.stdin.close()
+        except OSError:
+            pass
+        err_reader = getattr(proc, "_err_reader", None)
+        if err_reader is not None:
+            err_reader.join(timeout=2)
+        was_ready = self.on_exit(proc)
+        if was_ready is None:
+            return
+        ctx = getattr(proc, "_launch_ctx", {})
+        if not was_ready and ctx.get("tid") and not getattr(proc, "planned", False):
+            err_text = " ".join(filter(None, [getattr(proc, "_init_error", ""), " ".join(getattr(proc, "_stderr_tail", []))]))
+            if re.search(r"conversation[^\n]{0,80}(not found|does not exist)|no conversation|invalid conversation", err_text, re.I):
+                emit("log", text=f"agy: conversation {ctx['tid']} is gone; starting a new conversation")
+                self._force_new = True
+                self.retry_at = 0.0
+                emit("exit", code=code, ready=False, planned=True)
+                return
+        if getattr(proc, "planned", False):
+            pass
+        elif not was_ready or time.time() - self.started_at < 30:
+            self.start_failures += 1
+            self.retry_at = time.time() + min(300, 5 * 2 ** self.start_failures)
+        emit("exit", code=code, ready=was_ready, planned=bool(getattr(proc, "planned", False)))
+
+    def on_exit(self, proc):
+        with self.state_lock:
+            if proc is not self.proc:
+                return None
+            self.gen += 1
+            was_ready = self.ready
+            self.busy = False
+            self.ready = False
+            self.active_turn = None
+            self.requeue_locked()
+        return was_ready
+
+    def confirm(self, turn_id, failed=False):
+        with self.state_lock:
+            keep = []
+            for path, tid in self.sent:
+                if tid == turn_id or turn_id is None:
+                    self.finish_message(path, failed=failed)
+                else:
+                    keep.append((path, tid))
+            self.sent = keep
+            if turn_id is None:
+                self.unprocessed = []
+            else:
+                self.unprocessed = [t for t in self.unprocessed if t != turn_id]
+
+    def finish_message(self, path, failed=False):
+        name = os.path.basename(path)
+        if self.awaiting_handoff and name == f"handoff-{self.handoff_token}.json":
+            if failed:
+                self.start_failures += 1
+                self.retry_at = time.time() + min(300, 5 * 2 ** self.start_failures)
+                self.handoff_at = 0.0
+                emit("log", text="agy: handoff turn did not complete; requesting fresh context")
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                return
+            record = self.cc.thread_record(self.sess_dir)
+            try:
+                if record.get("threadId") != self.thread_id:
+                    raise ValueError("the designated conversation record changed during handoff")
+                record.pop("handoffPending", None)
+                record.pop("handoffReason", None)
+                self.write_thread_record(record)
+            except (OSError, ValueError) as e:
+                self.start_failures += 1
+                self.retry_at = time.time() + min(300, 5 * 2 ** self.start_failures)
+                self.handoff_at = 0.0
+                emit("log", text=f"agy: handoff finished but its record could not be updated: {e}; retrying")
+            else:
+                self.awaiting_handoff = False
+                self.handoff_reason = None
+                self.start_failures = 0
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    def requeue_locked(self):
+        for path, _ in self.sent:
+            try:
+                os.replace(path, os.path.join(self.inbox, os.path.basename(path)))
+            except FileNotFoundError:
+                pass
+        self.sent = []
+        self.unprocessed = []
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def can_start(self):
+        return time.time() >= self.retry_at
+
+    def send(self, path, text):
+        return self.send_batch([(path, text)])
+
+    def send_batch(self, items):
+        """Send one or more coalesced inbox messages as a single sequential `agy` turn."""
+        if not items:
+            return False
+        if not self.alive():
+            if self.can_start():
+                self.start()
+            return False
+        with self.state_lock:
+            if not self.ready or self.busy:
+                return False
+            gen = self.gen
+            proc = self.proc
+            self.turn_seq += 1
+            turn_id = f"agy-turn-{self.turn_seq}"
+            moved_pairs = []
+            try:
+                for path, _ in items:
+                    moved = os.path.join(self.sent_dir, os.path.basename(path))
+                    os.replace(path, moved)
+                    moved_pairs.append((path, moved))
+            except OSError:
+                for orig, moved in moved_pairs:
+                    try:
+                        os.replace(moved, orig)
+                    except OSError:
+                        pass
+                return False
+            self.active_turn = turn_id
+            self.busy = True
+            self.compacted_this_turn = False
+            self.last_write_at = time.time()
+            for _, moved in moved_pairs:
+                self.sent.append((moved, turn_id))
+            self.unprocessed.append(turn_id)
+
+        combined = items[0][1] if len(items) == 1 else "\n\n---\n\n".join(text for _, text in items)
+        payload = {"event": "user", "message": {"content": combined}}
+        try:
+            with self.write_lock:
+                proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+        except (BrokenPipeError, ValueError, OSError, AttributeError):
+            with self.state_lock:
+                if gen == self.gen:
+                    self.sent = [s for s in self.sent if s[1] != turn_id]
+                    self.unprocessed = [t for t in self.unprocessed if t != turn_id]
+                    if self.active_turn == turn_id:
+                        self.active_turn = None
+                        self.busy = False
+            for orig, moved in moved_pairs:
+                try:
+                    os.replace(moved, orig)
+                except FileNotFoundError:
+                    pass
+            return False
+        return True
+
+    def quiet(self, seconds):
+        with self.state_lock:
+            return not self.busy and not self.unprocessed and time.time() - self.last_output > seconds
+
+    def close(self, wait=60):
+        proc = self.proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.planned = True
+            end = time.time() + wait
+            while self.busy and time.time() < end and proc.poll() is None:
+                time.sleep(0.2)
+            try:
+                with self.write_lock:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+        else:
+            try:
+                with self.write_lock:
+                    proc.stdin.close()
+            except OSError:
+                pass
+        for reader in getattr(proc, "_readers", ()):
+            reader.join(timeout=2)
+
+
 def write_status(state, cop):
     """state/bridge-status.json, replaced whole: what bin/wait-insideman.py reads to tell whether the insideman has caught up."""
-    changing = isinstance(cop, CodexInsideman) and (cop.awaiting_handoff or cop.switch_pending())
+    changing = getattr(cop, "has_handoff", False) and (cop.awaiting_handoff or cop.switch_pending())
     st = {"at": time.time(), "alive": cop.alive(), "busy": bool(cop.busy or changing), "last_output": cop.last_output,
           "last_write": cop.last_write_at, "last_result": cop.last_result_at, "unprocessed": len(cop.unprocessed),
           "start_failures": cop.start_failures}
@@ -836,6 +1513,10 @@ def write_attach_info(state, backend):
         import codex_insideman as cc  # beside this file; os.environ is as the mod launched this bridge
         info = {"profile": env.get("INSIDEMAN_PROFILE", ""), "model": cc.model(), "effort": cc.effort(),
                 "codexBin": env.get("INSIDEMAN_CODEX_BIN", ""), "webSearch": env.get("INSIDEMAN_WEB_SEARCH", "")}
+    elif backend == "agy":
+        import agy_insideman as ac  # beside this file; os.environ is as the mod launched this bridge
+        info = {"profile": env.get("INSIDEMAN_PROFILE", ""), "model": ac.model(), "effort": ac.effort(),
+                "agyBin": env.get("INSIDEMAN_AGY_BIN", ""), "webSearch": env.get("INSIDEMAN_WEB_SEARCH", "")}
     else:
         info = {"profile": env.get("INSIDEMAN_PROFILE", ""), "claudeBin": env.get("INSIDEMAN_CLAUDE_BIN", ""),
                 "tools": env.get("INSIDEMAN_TOOLS", ""),
@@ -929,6 +1610,21 @@ def _has_final_header(text, final_id):
     return any(line == prefix or line.startswith(prefix + " ") for line in str(text).splitlines())
 
 
+def coalesce_activity_batch(activities, max_chars=500_000):
+    """Collect leading non-permit activity messages into one batch, stopping before any permit message or size cap."""
+    batch = []
+    total_chars = 0
+    for p_item, m_item in activities:
+        if m_item.get("permit"):
+            break
+        t_item = str(m_item.get("text", ""))
+        if batch and total_chars + len(t_item) > max_chars:
+            break
+        batch.append((p_item, t_item))
+        total_chars += len(t_item)
+    return batch
+
+
 def handoff_text(msg, waiting):
     """Replay a still-open FINAL only when it is not already in the ordinary activity queue."""
     text = str(msg.get("text", ""))
@@ -945,7 +1641,9 @@ def main():
     sess_dir, insideman_id, mode, main_cwd = sys.argv[1:5]
     owner = sys.argv[5] if len(sys.argv) > 5 else ""
     backend = sys.argv[6] if len(sys.argv) > 6 else "claude"
-    state = os.path.join(sess_dir, "state", "codex") if backend == "codex" else os.path.join(sess_dir, "state")
+    if backend not in ("claude", "codex", "agy"):
+        raise ValueError(f"unsupported backend: {backend}")
+    state = os.path.join(sess_dir, "state") if backend == "claude" else os.path.join(sess_dir, "state", backend)
     inbox = os.path.join(state, "inbox")
     sent_dir = os.path.join(inbox, "sent")
     os.makedirs(sent_dir, exist_ok=True)
@@ -1002,8 +1700,11 @@ def main():
 
     if backend == "codex":
         cop = CodexInsideman(sess_dir, state, main_cwd, lock.fileno(), sent_dir, inbox)
+    elif backend == "agy":
+        cop = AgyInsideman(sess_dir, state, main_cwd, lock.fileno(), sent_dir, inbox)
     else:
         cop = Insideman(sess_dir, state, insideman_id, mode, main_cwd, lock.fileno(), sent_dir, inbox)
+    has_handoff = getattr(cop, "has_handoff", False)
     restart_wanted = False
     permit_hold = False  # the user's own /insideman message is in a turn of its own: other activity waits
     permit_until = 0.0
@@ -1027,6 +1728,8 @@ def main():
     while True:
         if stopping.is_set():
             stop()
+        if hasattr(cop, "check_timeouts"):
+            cop.check_timeouts()
         if time.time() - status_at >= 0.5:
             write_status(state, cop)
             status_at = time.time()
@@ -1034,7 +1737,7 @@ def main():
             stop()
         if cop.start_failures >= MAX_START_FAILURES:
             close_permit(state)
-            if backend == "codex" and cop.alive():  # handoff failures can occur in an otherwise live app-server
+            if has_handoff and cop.alive():  # handoff failures can occur in an otherwise live reviewer process
                 cop.close(wait=30)
             emit("failed", text=f"the insideman failed to start {cop.start_failures} times in a row")
             return
@@ -1049,7 +1752,7 @@ def main():
         for path, msg in [w for w in waiting if w[1].get("type") == "parallel"]:
             # The choice itself is durable in parallel.json; a repeated command also retries a failed transition.
             os.remove(path)
-            if backend == "codex":
+            if has_handoff:
                 cop.start_failures = 0
                 cop.retry_at = 0.0
                 cop.handoff_requests = 0
@@ -1064,38 +1767,42 @@ def main():
         for path, msg in [w for w in waiting if w[1].get("type") == "stop"]:
             os.remove(path)
             stop()  # before any activity: a stop never waits behind a message
-        parallel_pending = backend == "codex" and cop.switch_pending()
-        handing_off = backend == "codex" and cop.awaiting_handoff
-        if backend == "codex" and cop.ready:
+        parallel_pending = has_handoff and cop.switch_pending()
+        handing_off = has_handoff and cop.awaiting_handoff
+        if has_handoff and cop.ready:
             for path, msg in [w for w in waiting if w[1].get("type") == "handoff"]:
                 if not cop.accepts_handoff(msg):
                     os.remove(path)  # an already completed or superseded handoff is not an activity message
-        for path, msg in [w for w in waiting if w[1].get("type") == "activity"]:
-            if restart_wanted or parallel_pending or handing_off:
-                continue  # it waits for the restart
-            if permit_hold:
-                continue  # the user's own turn runs alone: activity waits, in order, until it ends
+        activities = [w for w in waiting if w[1].get("type") == "activity"]
+        if activities and not (restart_wanted or parallel_pending or handing_off or permit_hold):
+            path, msg = activities[0]
             text = str(msg.get("text", ""))
             permit = msg.get("permit")
             if permit:
                 # the user's message waits for the insideman to be idle, so that no activity shares its turn
-                if cop.alive() and not settled(cop):
-                    break
-                p = permit if isinstance(permit, dict) else {}
-                if cop.send(path, with_permit(state, text, str(p.get("words") or ""), str(p.get("scope") or ""))):
-                    permit_hold, permit_until, permit_path = True, time.time() + PERMIT_SECONDS, path
-                else:
-                    close_permit(state)  # not delivered: its token reached no one (the message goes again)
+                if not (cop.alive() and not settled(cop)):
+                    p = permit if isinstance(permit, dict) else {}
+                    if cop.send(path, with_permit(state, text, str(p.get("words") or ""), str(p.get("scope") or ""))):
+                        permit_hold, permit_until, permit_path = True, time.time() + PERMIT_SECONDS, path
+                    else:
+                        close_permit(state)  # not delivered: its token reached no one (the message goes again)
+                    write_status(state, cop)  # at once: a waiting hook must not read the idle status from before it
+                    status_at = time.time()
+            elif getattr(cop, "sequential", False):
+                batch = coalesce_activity_batch(activities)
+                if batch:
+                    cop.send_batch(batch)
+                write_status(state, cop)
+                status_at = time.time()
             else:
                 cop.send(path, text)
-            write_status(state, cop)  # at once: a waiting hook must not read the idle status from before it
-            status_at = time.time()
-            break  # one message per pass, so a burst is not merged into one write
+                write_status(state, cop)  # at once: a waiting hook must not read the idle status from before it
+                status_at = time.time()
         if restart_wanted or parallel_pending:
             # Never end a starting handshake or a user-permit turn just to switch modes. Once the old reviewer
-            # is quiet, stop its app-server before starting the replacement under the same bridge lock.
-            idle = not cop.alive() or ((backend != "codex" or cop.ready) and cop.quiet(3))
-            if idle and (backend != "codex" or not permit_hold):
+            # is quiet, stop its process before starting the replacement under the same bridge lock.
+            idle = not cop.alive() or ((not has_handoff or cop.ready) and cop.quiet(3))
+            if idle and (not has_handoff or not permit_hold):
                 cop.close(wait=RESTART_WAIT_S)
                 if restart_wanted:
                     cop.retry_at = 0.0  # an explicitly requested restart permits a retry of failed settings
@@ -1121,9 +1828,9 @@ def main():
                     if time.time() - cop.handoff_at >= HANDOFF_ACK_RETRY_S:
                         if cop.handoff_requests >= MAX_START_FAILURES:
                             if getattr(cop, "handoff_reason", None) == "rules":
-                                emit("log", text="codex: did not receive the rules-update handoff context; restart or resume to retry")
+                                emit("log", text=f"{cop.backend_name}: did not receive the rules-update handoff context; restart or resume to retry")
                             else:
-                                emit("log", text="codex: did not receive the handoff context; retry /insideman parallel")
+                                emit("log", text=f"{cop.backend_name}: did not receive the handoff context; retry /insideman parallel")
                             cop.start_failures = MAX_START_FAILURES
                         else:
                             cop.announce_ready()  # a failed or lost acknowledgement can be regenerated by the mod

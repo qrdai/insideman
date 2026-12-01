@@ -7,8 +7,11 @@ import {
   KIND_HINTS,
   MAX_NON_BLOCKER_DEFAULT,
   LATE_FINAL_HINT,
+  MODEL_DEFAULTS,
   resolveMaxNotes,
   codexRulesOf,
+  agyRulesOf,
+  protocolForBackends,
   protocolWithCodex,
   renderResidentIo,
   composeWakeLines,
@@ -49,8 +52,11 @@ const note = (over: Partial<Note> = {}): Note => ({
 
 describe('reviewer model settings', () => {
   test('the built-in settings depend on the backend', () => {
+    expect(MODEL_DEFAULTS.agy).toEqual({ model: 'gemini-4-neon', effort: 'xhigh' })
     expect(resolveModel('codex', {}, {})).toEqual({ model: 'gpt-6.2-astra', effort: 'high', chosen: {} })
     expect(resolveModel('claude', {}, {})).toEqual({ model: 'claude-opus-5-5', effort: 'medium', chosen: {} })
+    expect(resolveModel('agy', {}, {})).toEqual({ model: 'gemini-4-neon', effort: 'xhigh', chosen: {} })
+    expect(resolveModel('agy', { effort: 'medium' }, { model: 'gemini-4-carbon' })).toEqual({ model: 'gemini-4-carbon', effort: 'medium', chosen: { effort: 'medium' } })
   })
   test('session and environment overrides take precedence independently', () => {
     const env = { model: 'gpt-6.2-sol', effort: 'medium' }
@@ -494,6 +500,13 @@ describe('revision tagging, rules handoff, and combined wake replies', () => {
     const parallelText = composeReviewerHandoff({ ...base, reason: 'parallel' })
     expect(parallelText).toContain('The user changed your parallel-review mode.')
     expect(composeReviewerHandoff(base)).toBe(parallelText)
+
+    const agyText = composeReviewerHandoff({ ...base, reason: 'rules', label: 'Antigravity', otherLabels: ['Claude', 'Codex'] })
+    expect(agyText).toContain('# Antigravity reviewer handoff')
+    expect(agyText).toContain('The reviewer rules were updated.')
+    expect(agyText).toContain('new designated Antigravity reviewer')
+    expect(agyText).toContain('Existing Antigravity-authored notes are yours to follow up')
+    expect(agyText).toContain("other insidemen's notes (Claude, Codex) are not yours to retract or resolve")
   })
 
   test('composeWakeLines produces self-contained replacement instructions and preserves keepGoing', () => {
@@ -561,14 +574,43 @@ describe('prompt file replacement anchor integrity', () => {
     expect(codex).not.toContain('Without git or without Bash, read the changed files.')
   })
 
-  test('protocolWithCodex transforms line 3 in plugin/prompts/main-protocol.md for single and dual backends', () => {
+  test('agyRulesOf transforms all expected anchors in plugin/prompts/insideman-system.md', () => {
+    const agy = agyRulesOf(systemMd)
+    expect(agy).not.toBe(systemMd)
+    expect(agy).toContain('First write down every problem you suspect, in a file in your working directory using run_command.')
+    expect(agy).not.toContain('(the Write and Edit tools cannot write there)')
+    expect(agy).toContain('You may write only inside your own working directory (your cwd), with run_command, for your own notes and research.')
+    expect(agy).not.toContain('(your cwd), with Bash, for your own notes')
+    expect(agy).toContain('Without git, read the changed files with read_file.')
+    expect(agy).not.toContain('Without git or without Bash, read the changed files.')
+  })
+
+  test('protocolForBackends and protocolWithCodex transform line 3 in plugin/prompts/main-protocol.md across 1/2/3-way combos', () => {
+    expect(protocolForBackends(protocolMd, ['claude'])).toBe(protocolMd)
+    expect(protocolForBackends(protocolMd, [])).toBe(protocolMd)
+
     const codexOnly = protocolWithCodex(protocolMd, false)
     expect(codexOnly).not.toBe(protocolMd)
     expect(codexOnly).toContain('The user has an insideman: a Codex session that watches this session for the user and checks your work.')
+    expect(protocolForBackends(protocolMd, ['codex'])).toBe(codexOnly)
+
+    const agyOnly = protocolForBackends(protocolMd, ['agy'])
+    expect(agyOnly).toContain('The user has an insideman: an Antigravity session that watches this session for the user and checks your work.')
 
     const both = protocolWithCodex(protocolMd, true)
     expect(both).not.toBe(protocolMd)
     expect(both).toContain('two other agent sessions (one Claude, one Codex)')
+    expect(protocolForBackends(protocolMd, ['claude', 'codex'])).toBe(both)
+
+    const claudeAgy = protocolForBackends(protocolMd, ['claude', 'agy'])
+    expect(claudeAgy).toContain('two other agent sessions (one Claude, one Antigravity)')
+
+    const codexAgy = protocolForBackends(protocolMd, ['codex', 'agy'])
+    expect(codexAgy).toContain('two other agent sessions (one Codex, one Antigravity)')
+
+    const allThree = protocolForBackends(protocolMd, ['claude', 'codex', 'agy'])
+    expect(allThree).toContain('three other agent sessions (Claude, Codex, and Antigravity)')
+    expect(allThree).toContain('"The insideman" below means any of them.')
   })
 
   test('renderResidentIo transforms cadence, batch, profile, and no-sandbox anchors in plugin/prompts/io-resident.md', () => {

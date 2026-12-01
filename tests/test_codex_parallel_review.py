@@ -361,7 +361,7 @@ class ParentNoteToolsTest(unittest.TestCase):
     def test_missing_parent_file_refuses_parent_only_mode(self):
         (self.state / 'thread.json').unlink()
         result = self.call_notes({'text': 'x', 'permit': 'x'}, {'threadId': 'parent'})
-        self.assertIn('only the parent Codex reviewer', result['content'][0]['text'])
+        self.assertIn('only the parent insideman session may call this tool', result['content'][0]['text'])
 
 
 if __name__ == '__main__':

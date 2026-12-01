@@ -19,7 +19,7 @@ export type Note = {
   finalId?: string // the FINAL message the note is about, when it is about the main agent's final reply
   reraiseIgnored?: boolean // re-raised because the main agent neither answered nor acted on it
   mainTurn?: string // `<main process pid>:<turn>` the note came in, for the per-turn budget
-  by?: string // the insideman that sent it ('claude' or 'codex'); a record without it is the Claude insideman's
+  by?: string // the insideman that sent it ('claude', 'codex', or 'agy'); a record without it is the Claude insideman's
 }
 export type Goal = { condition: string; at: string; wakes: number; idleWakes: number; status: 'active' | 'met' | 'impossible' | 'cleared'; reason?: string }
 
@@ -47,10 +47,12 @@ export type RowInput = {
 }
 
 type ModelChoice = { model?: string; effort?: string }
-const MODEL_DEFAULTS = { // as insideman-run.sh, codex_insideman.py
+export type BackendName = 'claude' | 'codex' | 'agy'
+export const MODEL_DEFAULTS = { // as insideman-run.sh, codex_insideman.py, agy_insideman.py
   claude: { model: 'claude-opus-5-5', effort: 'medium' },
   codex: { model: 'gpt-6.2-astra', effort: 'high' },
-}
+  agy: { model: 'gemini-4-neon', effort: 'xhigh' },
+} as const
 
 /** The session's choice (/insideman model), else the environment's, else the backend's defaults. */
 export function resolveModel(cop: keyof typeof MODEL_DEFAULTS, chosen: ModelChoice, env: ModelChoice): { model: string; effort: string; chosen: ModelChoice } {
@@ -107,12 +109,40 @@ export function codexRulesOf(rules: string): string {
     .replace('Without git or without Bash, read the changed files.', 'Without git, read the changed files.')
 }
 
-/** The main agent's insideman section when a Codex insideman is in use (a profile's own protocol text is left as it is). */
+/** The rules for an Antigravity insideman: it uses read_file and sandboxed run_command, and has no Bash, Edit or Write tools. */
+export function agyRulesOf(rules: string): string {
+  return rules
+    .replace('First write down every problem you suspect: in a file in your working directory, with Bash (the Write and Edit tools cannot write there), or, without Bash, in your own reply text (weaker: a compaction of your context may drop it).', 'First write down every problem you suspect, in a file in your working directory using run_command.')
+    .replace('You may write only inside your own working directory (your cwd), with Bash, for your own notes and research.', 'You may write only inside your own working directory (your cwd), with run_command, for your own notes and research.')
+    .replace('Without git or without Bash, read the changed files.', 'Without git, read the changed files with read_file.')
+}
+
+const BACKEND_LABEL: Record<BackendName, string> = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' }
+const PROTOCOL_HEAD = 'The user has an insideman: a second Claude session that watches this session for the user and checks your work.'
+
+/** The main agent's insideman section adapted to the active reviewer backend(s) (a profile's own protocol text is left as it is). */
+export function protocolForBackends(protocol: string, cops: readonly BackendName[]): string {
+  const unique = [...new Set(cops)]
+  if (unique.length === 0 || (unique.length === 1 && unique[0] === 'claude')) return protocol
+  let replacement: string
+  if (unique.length === 1) {
+    const only = unique[0]!
+    const article = only === 'agy' ? 'an' : 'a'
+    replacement = `The user has an insideman: ${article} ${BACKEND_LABEL[only]} session that watches this session for the user and checks your work.`
+  } else if (unique.length === 2) {
+    const [a, b] = unique as [BackendName, BackendName]
+    replacement = `The user has insidemen: two other agent sessions (one ${BACKEND_LABEL[a]}, one ${BACKEND_LABEL[b]}) that watch this session for the user and check your work. "The insideman" below means either.`
+  } else {
+    const names = unique.map(c => BACKEND_LABEL[c])
+    const listed = `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}`
+    replacement = `The user has insidemen: ${unique.length === 3 ? 'three' : String(unique.length)} other agent sessions (${listed}) that watch this session for the user and check your work. "The insideman" below means any of them.`
+  }
+  return protocol.replace(PROTOCOL_HEAD, replacement)
+}
+
+/** Compatibility wrapper for 2-backend callers; prefer protocolForBackends. */
 export function protocolWithCodex(protocol: string, withClaude: boolean): string {
-  return protocol
-    .replace('The user has an insideman: a second Claude session that watches this session for the user and checks your work.', withClaude
-      ? 'The user has insidemen: two other agent sessions (one Claude, one Codex) that watch this session for the user and check your work. "The insideman" below means either.'
-      : 'The user has an insideman: a Codex session that watches this session for the user and checks your work.')
+  return protocolForBackends(protocol, withClaude ? ['claude', 'codex'] : ['codex'])
 }
 
 /** Adapts prompts/io-resident.md to the configured batch window, review cadence, and custom profile (INSIDEMAN_PROFILE). */
@@ -445,19 +475,28 @@ export function composeInstructionsUpdate(charter: CharterEntry[], goal: Goal | 
   return out.join('\n')
 }
 
-/** Context for a fresh Codex reviewer of the same Claude conversation, without repeating completed review actions. */
+/** Context for a fresh reviewer (Codex or Antigravity) of the same Claude conversation, without repeating completed review actions. */
 export function composeReviewerHandoff(p: {
   previousThreadId: string; transcriptPath: string; stateDir: string; ledger: LedgerEntry[]; maxChars: number
   notes: Note[]; charter: CharterEntry[]; goal: Goal | null
   reason?: 'parallel' | 'rules'
+  label?: string
+  otherLabels?: readonly string[]
 }): string {
+  const label = p.label || 'Codex'
+  const otherLabels = p.otherLabels ?? ['Claude']
+  const othersClause = otherLabels.length === 1
+    ? `the ${otherLabels[0]} insideman's notes are not yours to retract or resolve.`
+    : otherLabels.length > 1
+      ? `other insidemen's notes (${otherLabels.join(', ')}) are not yours to retract or resolve.`
+      : "other insidemen's notes are not yours to retract or resolve."
   const why = p.reason === 'rules' ? 'The reviewer rules were updated.' : 'The user changed your parallel-review mode.'
   const out = [
-    '# Codex reviewer handoff', '',
-    `${why} You are the new designated Codex reviewer of the same main Claude session. The previous Codex thread ${p.previousThreadId} is retained on disk, but this thread has a new context.`,
+    `# ${label} reviewer handoff`, '',
+    `${why} You are the new designated ${label} reviewer of the same main Claude session. The previous ${label} thread ${p.previousThreadId} is retained on disk, but this thread has a new context.`,
     `The main transcript remains at ${p.transcriptPath || '(not available)'}. Read the relevant parts when needed to establish what happened before this handoff.`,
-    'If you need evidence from the prior Codex review, consult that thread by ID. Do not replay its historical user messages as new requests or reuse its old standing-instruction permits.',
-    `The existing note records, including their authors, evidence, statuses and main-agent replies, are in ${p.stateDir}/notes.json. Existing Codex-authored notes are yours to follow up; the Claude insideman's notes are not yours to retract or resolve. The note ids do not change.`,
+    `If you need evidence from the prior ${label} review, consult that thread by ID. Do not replay its historical user messages as new requests or reuse its old standing-instruction permits.`,
+    `The existing note records, including their authors, evidence, statuses and main-agent replies, are in ${p.stateDir}/notes.json. Existing ${label}-authored notes are yours to follow up; ${othersClause} The note ids do not change.`,
     '', '## Current open, rebutted and reported-fixed notes', '',
     'These are status records, not new note events or new rebuttals. Read the complete notes file when a record is omitted or you need earlier notes.', '',
   ]

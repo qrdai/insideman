@@ -4,6 +4,7 @@
 #   insideman-attach                       list the sessions that have an insideman, newest first
 #   insideman-attach <id or prefix>        open that main session's insideman (as /insideman attach prints it)
 #   insideman-attach <id or prefix> codex  open its Codex insideman instead (codex resume, with the same settings)
+#   insideman-attach <id or prefix> agy    open its Antigravity insideman instead (agy -r, with the same settings)
 #
 # The resident insideman is paused first: this script writes its pid to state/attached (a bridge the mod starts
 # meanwhile waits for it to go), stops the running bridge, and takes the session lock once the insideman has finished
@@ -49,8 +50,17 @@ if env is None:
     except (OSError, ValueError, AttributeError):
         env = None
 b = [x.strip().lower() for x in str(env or "").split(",") if x.strip()]
-chosen = m.get("insidemen") or (["claude", "codex"] if "both" in b else [x for x in ("claude", "codex") if x in b]) or ["codex"]
-print(m["insidemanId"], int(bool(m.get("started"))), "claude" if "claude" in chosen else "codex", m["mainCwd"])' "$state/meta.json")
+wanted = []
+for x in b:
+    if x == "both":
+        wanted.extend(["claude", "codex"])
+    elif x == "all":
+        wanted.extend(["claude", "codex", "agy"])
+    elif x in ("claude", "codex", "agy"):
+        wanted.append(x)
+chosen = m.get("insidemen") or [x for x in ("claude", "codex", "agy") if x in wanted] or ["codex"]
+default_backend = next((x for x in ("claude", "codex", "agy") if x in chosen), "codex")
+print(m["insidemanId"], int(bool(m.get("started"))), default_backend, m["mainCwd"])' "$state/meta.json")
 backend=${2:-$default_backend}
 # the session's own model and effort for the insideman (/insideman model, state[/codex]/model.json), as its bridge uses them
 model_from_choice() {  # model_from_choice <model variable> <effort variable>
@@ -70,8 +80,13 @@ if [ "$backend" = codex ]; then
   [ -f "$state/thread.json" ] || { echo "This session's Codex insideman has no thread yet (/insideman use codex, then it starts with the next activity)."; exit 1; }
   python3 "$here/codex_insideman.py" check-attach "$dir"
   insideman_id=codex  # its bridge runs as: bridge.py <dir> codex ...
+elif [ "$backend" = agy ]; then
+  state=$dir/state/agy
+  [ -f "$state/thread.json" ] || { echo "This session's Antigravity insideman has no conversation yet (/insideman use agy, then it starts with the next activity)."; exit 1; }
+  python3 "$here/agy_insideman.py" check-attach "$dir"
+  insideman_id=agy  # its bridge runs as: bridge.py <dir> agy ...
 elif [ "$backend" != claude ]; then
-  echo "unknown insideman $backend (claude or codex)"; exit 2
+  echo "unknown insideman $backend (claude, codex or agy)"; exit 2
 fi
 # the Claude insideman's settings, where the mod keeps every session's (a folder the insideman may not read): checked
 # before anything is paused, and never run without them (they carry its sandbox and the credential rules)
@@ -83,7 +98,7 @@ if [ "$backend" = claude ]; then
   fi
   export INSIDEMAN_SETTINGS_FILE=$settings_file
 fi
-[ "$started" = 1 ] || [ "$backend" = codex ] || { echo "This insideman has not started yet: it starts with the main session's first activity."; exit 1; }
+[ "$started" = 1 ] || [ "$backend" != claude ] || { echo "This insideman has not started yet: it starts with the main session's first activity."; exit 1; }
 
 if [ -f "$state/attached" ] && kill -0 "$(cat "$state/attached")" 2>/dev/null; then
   echo "This insideman is already open in another terminal (process $(cat "$state/attached"))."; exit 1
@@ -140,6 +155,35 @@ PY
   rm -f "$state/attached"
   echo "The Codex insideman is resident again; the main session's activity that waited goes to it now."
   echo "(To open it again, run insideman-attach again, not the codex resume line above: that one lacks its settings.)"
+  exit $code
+fi
+if [ "$backend" = agy ]; then
+  # as the bridge runs it: the profile's note kinds, the Antigravity model and effort the mod gave it (state/agy/attach.json)
+  if [ -f "$state/attach.json" ]; then
+    eval "$(python3 - "$state/attach.json" <<'PY'
+import json, shlex, sys
+a = json.load(open(sys.argv[1]))
+for k, v in (("INSIDEMAN_PROFILE", a.get("profile")), ("INSIDEMAN_AGY_MODEL", a.get("model")),
+             ("INSIDEMAN_AGY_BIN", a.get("agyBin"))):
+    if v:
+        print(f"export {k}={shlex.quote(v)}")
+if "effort" in a and a.get("effort") is not None:
+    print(f"export INSIDEMAN_AGY_EFFORT={shlex.quote(str(a.get('effort')))}")
+print("export INSIDEMAN_WEB_SEARCH=1" if a.get("webSearch") == "1" else "unset INSIDEMAN_WEB_SEARCH")
+PY
+)"
+  fi
+  model_from_choice INSIDEMAN_AGY_MODEL INSIDEMAN_AGY_EFFORT
+  profile_json=""
+  [ -n "${INSIDEMAN_PROFILE:-}" ] && [ -f "$INSIDEMAN_PROFILE/profile.json" ] && profile_json=$INSIDEMAN_PROFILE/profile.json
+  echo "Opening the Antigravity insideman of main session $(basename "$dir"). Exit (/exit or Ctrl+D) to put it back to work."
+  set +e
+  python3 "$here/agy_insideman.py" attach "$dir" "$main_cwd" "$profile_json"
+  code=$?
+  set -e
+  rm -f "$state/attached"
+  echo "The Antigravity insideman is resident again; the main session's activity that waited goes to it now."
+  echo "(To open it again, run insideman-attach again, not a bare agy -r command: that one lacks its settings.)"
   exit $code
 fi
 # as the bridge runs it: the profile (its note kinds), the claude binary, the tools, and the model and effort the

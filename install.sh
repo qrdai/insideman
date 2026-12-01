@@ -162,7 +162,7 @@ if [ "$(uname -s)" = Linux ]; then
   if command -v bwrap >/dev/null && command -v socat >/dev/null && bwrap_ok; then
     echo "sandbox: OK (the insideman's Bash runs confined to its own folder)"
   else
-    echo "sandbox: NOT WORKING -- the Claude insideman runs without Bash (it can still read files and search), and the Codex insideman cannot run (set INSIDEMAN_BACKENDS=claude)"
+    echo "sandbox: NOT WORKING -- the Claude insideman runs without Bash (it can still read files and search), and the Codex and Antigravity insidemen cannot run (set INSIDEMAN_BACKENDS=claude)"
   fi
 fi
 

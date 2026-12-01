@@ -10,7 +10,7 @@ A second, independent agent that reads the main agent's **entire live context**�
 
 ![Claude Code 2.1.330+](https://img.shields.io/badge/Claude%20Code-2.1.330%2B-2b2824?style=flat-square&labelColor=57534e)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-2b2824?style=flat-square&labelColor=57534e)
-![Backends: Codex · Claude](https://img.shields.io/badge/Backends-Codex%20%C2%B7%20Claude-d97757?style=flat-square&labelColor=2b2824)
+![Backends: Codex · Claude · Antigravity](https://img.shields.io/badge/Backends-Codex%20%C2%B7%20Claude%20%C2%B7%20Antigravity-d97757?style=flat-square&labelColor=2b2824)
 ![License: MIT](https://img.shields.io/badge/License-MIT-4f8a62?style=flat-square&labelColor=2b2824)
 
 <br/>
@@ -45,10 +45,10 @@ Most tools either review a static diff at the end or block the Stop hook with me
 
 Four design principles keep it useful instead of noisy or slow:
 
-1. **Full live context, end to end.** One long-lived reviewer session (Codex by default, Claude, or both) receives the main agent's complete context as it happens—every message you send, the main agent's thinking, every tool call and tool output, compactions, and every reply (as text: images and documents appear as placeholders). It retains your verbatim instructions and standing rules even across compactions.
+1. **Full live context, end to end.** One or more long-lived reviewer sessions (Codex by default, Claude, Antigravity `agy`, or any combination) receive the main agent's complete context as it happens—every message you send, the main agent's thinking, every tool call and tool output, compactions, and every reply (as text: images and documents appear as placeholders). Each retains your verbatim instructions and standing rules even across compactions.
 2. **Verifies independently.** It never takes the main agent's word for anything. It inspects files, `git diff`, and logs in its own read-only sandbox before speaking.
 3. **Quiet by default.** No style nits, no alternative designs, no plans of its own, no interrupting work in progress. Most turns it says nothing; it speaks only when the main agent has **already** made a concrete, evidence-backed mistake.
-4. **Non-blocking.** By default, insideman runs completely asynchronously in the background—it **never blocks** the main agent or slows down your session (synchronous waiting via `INSIDEMAN_SYNC_BACKLOG` is opt-in). The Codex reviewer defaults to `gpt-6.2-astra` at `high` effort (the Claude reviewer uses `medium` effort). It flushes key moments in 1.5 s and batches routine activity every 30 s. You can choose `low` effort (`/insideman model … low`) or a faster / open-source model supported by your Claude Code or Codex endpoint for quicker mid-turn feedback and lower cost.
+4. **Non-blocking.** By default, insideman runs completely asynchronously in the background—it **never blocks** the main agent or slows down your session (synchronous waiting via `INSIDEMAN_SYNC_BACKLOG` is opt-in). The Codex reviewer defaults to `gpt-6.2-astra` at `high` effort, the Antigravity (`agy`) reviewer defaults to `gemini-4-neon` at `xhigh` effort, and the Claude reviewer uses `medium` effort. It flushes key moments in 1.5 s and batches routine activity every 30 s. You can choose `low` effort (`/insideman model … low`) or a faster model supported by your Claude Code, Codex, or Antigravity endpoint for quicker mid-turn feedback and lower cost.
 
 > [!NOTE]
 > **Intentional trade-off:** reading the main agent's reasoning can anchor a reviewer, which is why many diff reviewers hide the author's rationale. insideman needs the full conversation to check claims and user instructions, and counters anchoring with strict evidence rules and a cross-model default (Codex watching Claude).
@@ -84,7 +84,7 @@ Before sending a note, insideman applies a materiality bar (code/test/experiment
 
 ## Quick start
 
-**Requirements:** Claude Code `2.1.330+` and Python `3.11+`. For the default Codex backend, the `codex` CLI on `PATH` and logged in (`codex login`), plus `bubblewrap` and `socat` on Linux (installed automatically where possible). Without Codex, set `INSIDEMAN_BACKENDS=claude`.
+**Requirements:** Claude Code `2.1.330+` and Python `3.11+`. For the default Codex backend, the `codex` CLI on `PATH` and logged in (`codex login`), plus `bubblewrap` and `socat` on Linux (installed automatically where possible). For the Antigravity backend (`INSIDEMAN_BACKENDS=agy`), the `agy` CLI (`1.5.20+`) on `PATH` and authenticated, plus a working sandbox. Without Codex or Antigravity, set `INSIDEMAN_BACKENDS=claude`.
 
 ```bash
 git clone https://github.com/qrdai/insideman ~/insideman && ~/insideman/install.sh
@@ -104,23 +104,23 @@ You can talk to your insideman privately at any time—its replies are shown onl
 | `/insideman` | Show status: rounds, cost, active notes, goal, and last error |
 | `/insideman <text>` | Talk directly to the insideman; standing instructions sent this way can be kept for this project |
 | `/insideman --global <text>` | Same, allowing a standing instruction to be kept across all sessions |
-| `/insideman claude <text>` · `codex <text>` | Address a specific insideman when running both |
+| `/insideman claude <text>` · `codex <text>` · `agy <text>` | Address a specific insideman when running multiple |
 | `/insideman remember [--global\|--session] <text>` | Add a standing instruction directly (default scope: project) |
 | `/insideman list` · `forget <id>` | List or remove standing instructions |
 | `/insideman goal <condition>` · `goal clear` | Set or clear a session goal—verified by checking, not just reading the chat |
-| `/insideman use claude\|codex\|both` | Switch which backend(s) watch this session |
-| `/insideman parallel [on\|off]` | Show or change the Codex reviewer's ability to delegate to subagents in this session |
-| `/insideman model [claude\|codex] [<model>] [<effort>\|default]` | View or change an insideman's model and effort for this session |
-| `/insideman attach [claude\|codex]` | Print the command to open the insideman's own session in a terminal |
+| `/insideman use claude\|codex\|agy\|both\|all` | Switch which backend(s) watch this session (comma-separated subsets like `codex,agy` also work) |
+| `/insideman parallel [codex\|agy] [on\|off]` | Show or change the Codex or Antigravity reviewer's ability to delegate to subagents in this session |
+| `/insideman model [claude\|codex\|agy] [<model>] [<effort>\|default]` | View or change an insideman's model and effort for this session |
+| `/insideman attach [claude\|codex\|agy]` | Print the command to open the insideman's own session in a terminal |
 | `/insideman off` · `on` | Pause or resume the insideman for this session |
 
 ## Backends, cadence & safety
 
-- **Cross-model by default:** New sessions start with Codex (`INSIDEMAN_BACKENDS=codex`), or you can run `claude`, or `both` in parallel (shared note ids `c1, c2, …` with cross-reviewer deduplication).
-- **Optional parallel Codex review:** With `INSIDEMAN_CODEX_PARALLEL_REVIEW=1`, the Codex reviewer can delegate independent evidence checks to its own subagents and report the findings itself. Only the parent reviewer can send notes or respond to rebuttals, and every subagent inherits the reviewer's sandbox and approval policy. Delegation can consume more model tokens and may lengthen a review; it is off unless you opt in.
+- **Cross-model by default:** New sessions start with Codex (`INSIDEMAN_BACKENDS=codex`), or you can run `claude`, `agy` (Antigravity CLI), `both` (`claude,codex`), `all` (`claude,codex,agy`), or any comma-separated subset in parallel (shared note ids `c1, c2, …` with cross-reviewer deduplication; goal judging priority `claude > codex > agy`).
+- **Optional parallel review (Codex & Antigravity):** With `INSIDEMAN_CODEX_PARALLEL_REVIEW=1` or `INSIDEMAN_AGY_PARALLEL_REVIEW=1` (or `/insideman parallel [codex|agy] on`), the reviewer can delegate independent evidence checks to subagents and report the findings itself. Only the parent reviewer can send notes or respond to rebuttals, and subagents inherit the reviewer's sandbox. Delegation can consume more model tokens and may lengthen a review; it is off unless you opt in.
 - **Review cadence:** Default `stream` mode flushes key moments (user prompts, claims of done/passing, test runs, test edits, destructive commands, compactions, note replies) within 1.5 s and batches everything else (up to 30 s). Switch to `turn` or `agent-end` for fewer turns, or set `INSIDEMAN_SYNC_BACKLOG` (`1`, `3`, `5`, `strict`) to wait for reviews and hold stops synchronously.
-- **Sandboxed & injection-resistant:** Interactive sessions only (`INSIDEMAN_CHILD=1` prevents recursion). The insideman runs with a whitelisted environment, no GPU, no `WebFetch`, no web search unless `INSIDEMAN_WEB_SEARCH=1` (and no shell network for Codex), and can write only inside its own `work/` folder. Saving a standing instruction via `remember_instruction` requires a one-time permit injected only into your `/insideman` message (stored as SHA-256), must match your entire message verbatim, and cannot exceed your command's scope.
-- **No credentials, your own authentication:** The Claude insideman may not read credential locations (`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.netrc`, `.env` files and more; its Bash is held back from the home-folder ones and the project's own `.env` only); the Codex sandbox cannot deny reads, so the Codex insideman can read them. Both authenticate only from your user settings and your organization's managed settings, and take `INSIDEMAN_*` settings only from you: a project's, a local file's or the command line's settings cannot point them (or what only they send: your `/insideman` messages, the charter, the goal) at another endpoint. These controls guard against what the insideman reads, not against the main agent itself; see the [threat model](docs/architecture.md#security--permit-mechanics).
+- **Sandboxed & injection-resistant:** Interactive sessions only (`INSIDEMAN_CHILD=1` prevents recursion). The insideman runs with a whitelisted environment, no GPU, no `WebFetch` / `read_url`, no web search unless `INSIDEMAN_WEB_SEARCH=1` (and no shell network in sandbox), and can write only inside its own `work/` folder (`work-codex/`, `work-agy/`). Saving a standing instruction via `remember_instruction` requires a one-time permit injected only into your `/insideman` message (stored as SHA-256), must match your entire message verbatim, and cannot exceed your command's scope.
+- **No credentials, your own authentication:** The Claude and Antigravity insidemen deny reading credential locations (`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.netrc`, `~/.gemini/antigravity-cli/antigravity-oauth-token`, `.env` files, and more); the Codex sandbox cannot deny reads, so the Codex insideman can read them. All backends authenticate only from your user settings and your organization's managed settings (Antigravity keeps your real `HOME` with no OAuth token copying), and take `INSIDEMAN_*` settings only from you: a project's, a local file's or the command line's settings cannot point them (or what only they send: your `/insideman` messages, the charter, the goal) at another endpoint. These controls guard against what the insideman reads, not against the main agent itself; see the [threat model](docs/architecture.md#security--permit-mechanics).
 
 <details>
 <summary><strong>Configuration (environment variables)</strong> — click to expand</summary>
@@ -129,9 +129,11 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `INSIDEMAN_BACKENDS` | `codex` | Backends for new sessions: `codex`, `claude`, `claude,codex`, or `both` |
+| `INSIDEMAN_BACKENDS` | `codex` | Backends for new sessions: `codex`, `claude`, `agy`, `both`, `all`, or a comma-separated subset |
 | `INSIDEMAN_CODEX_MODEL`, `INSIDEMAN_CODEX_EFFORT`, `INSIDEMAN_CODEX_BIN` | `gpt-6.2-astra`, `high`, `codex` on `PATH` | Codex insideman model, effort, and binary |
 | `INSIDEMAN_CODEX_PARALLEL_REVIEW` | `0` | Set to `1` to allow the Codex insideman to delegate independent review checks to Codex subagents |
+| `INSIDEMAN_AGY_MODEL`, `INSIDEMAN_AGY_EFFORT`, `INSIDEMAN_AGY_BIN` | `gemini-4-neon`, `xhigh`, `agy` on `PATH` | Antigravity (`agy`) insideman model, effort, and binary |
+| `INSIDEMAN_AGY_PARALLEL_REVIEW` | `0` | Set to `1` to allow the Antigravity insideman to delegate larger checks to read-only subagents defined via `define_subagent` |
 | `INSIDEMAN_MODEL`, `INSIDEMAN_EFFORT` | `claude-opus-5-5`, `medium` | Claude insideman model and effort |
 | `INSIDEMAN_REVIEW_MODE` | `stream` | `stream`, `turn`, or `agent-end` |
 | `INSIDEMAN_REVIEW_INTERVAL` | `1` | Send every N updates/stops in `turn` or `agent-end` mode |
