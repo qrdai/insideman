@@ -8,7 +8,17 @@
         "type": "object",
         "properties": {
           "kind": {
-            "enum": ["unsupported_claim", "dropped_instruction", "weakened_test", "misread_result", "missed_case", "reply_quality"]
+            "enum": [
+              "unsupported_claim",
+              "dropped_instruction",
+              "weakened_test",
+              "misread_result",
+              "missed_case",
+              "reply_quality",
+              "ungrounded_caution",
+              "misinterpreted_intent",
+              "silent_override"
+            ]
           },
           "severity": { "enum": ["concern", "blocker"] },
           "claim": { "type": "string", "description": "One problem: what the main agent got wrong or missed." },

@@ -71,11 +71,78 @@ export function useCommandAliases(aliases: readonly string[]): void {
 // The insideman sees each row as the main agent did: Claude Code already bounds what the main agent gets (Bash
 // output inline up to 30k chars by default, Read up to 2000 lines). This cap is only a guard against an extreme row.
 export const ROW_MAX = 200_000
-export const KINDS = new Set(['unsupported_claim', 'dropped_instruction', 'weakened_test', 'misread_result', 'missed_case', 'reply_quality'])
+export const MAX_NON_BLOCKER_DEFAULT = 4
+export const KINDS = new Set([
+  'unsupported_claim',
+  'dropped_instruction',
+  'weakened_test',
+  'misread_result',
+  'missed_case',
+  'reply_quality',
+  'ungrounded_caution',
+  'misinterpreted_intent',
+  'silent_override',
+])
 /** Notes about how the main agent writes to the user: delivered, but never a reason to interrupt or wake it. */
 export const NO_WAKE_KINDS = new Set(['reply_quality'])
 /** A line added under a note of that kind, for the main agent. */
 export const KIND_HINTS = new Map<string, string>([['reply_quality', '(About how you write to the user: for your next replies.)']])
+
+/** Per-turn non-blocker note cap: INSIDEMAN_MAX_NOTES env overrides a profile's maxNotesPerTurn, else default 4 (0 = unlimited). */
+export function resolveMaxNotes(envValue: string | undefined, profileMax?: number): number {
+  const trimmed = envValue?.trim()
+  if (trimmed !== undefined && /^\d+$/.test(trimmed)) {
+    const parsed = Number(trimmed)
+    if (Number.isSafeInteger(parsed)) return parsed
+  }
+  if (typeof profileMax === 'number' && Number.isSafeInteger(profileMax) && profileMax >= 0) return profileMax
+  return MAX_NON_BLOCKER_DEFAULT
+}
+
+/** The rules for a Codex insideman: it writes with its shell and patch tool, and has no tools named Bash, Edit or Write. */
+export function codexRulesOf(rules: string): string {
+  return rules
+    .replace('First write down every problem you suspect: in a file in your working directory, with Bash (the Write and Edit tools cannot write there), or, without Bash, in your own reply text (weaker: a compaction of your context may drop it).', 'First write down every problem you suspect, in a file in your working directory.')
+    .replace('You may write only inside your own working directory (your cwd), with Bash, for your own notes and research.', 'You may write only inside your own working directory (your cwd), for your own notes and research.')
+    .replace('Without git or without Bash, read the changed files.', 'Without git, read the changed files.')
+}
+
+/** The main agent's insideman section when a Codex insideman is in use (a profile's own protocol text is left as it is). */
+export function protocolWithCodex(protocol: string, withClaude: boolean): string {
+  return protocol
+    .replace('The user has an insideman: a second Claude session that watches this session for the user and checks your work.', withClaude
+      ? 'The user has insidemen: two other agent sessions (one Claude, one Codex) that watch this session for the user and check your work. "The insideman" below means either.'
+      : 'The user has an insideman: a Codex session that watches this session for the user and checks your work.')
+}
+
+/** Adapts prompts/io-resident.md to the configured batch window, review cadence, and custom profile (INSIDEMAN_PROFILE). */
+export function renderResidentIo(
+  io: string,
+  opts: { batchSecs: number; reviewMode: 'stream' | 'turn' | 'agent-end'; reviewInterval: number; hasProfile: boolean; judgingHasCodeChanges: boolean },
+): string {
+  let out = io.replace('about every 30 seconds', `about every ${opts.batchSecs} seconds`)
+  const KEY_AND_BATCH = /They come at once at key moments \([^)]*\) and otherwise in batches about every \d+ seconds\./
+  const n = opts.reviewInterval
+  if (opts.reviewMode === 'turn')
+    out = out.replace(KEY_AND_BATCH, `They come ${n === 1 ? 'after each step' : `after every ${n} steps`} of the main agent (a step is one model response and its tool results; the end of its turn counts as a step), with everything since the last one.`)
+  if (opts.reviewMode === 'agent-end')
+    out = out.replace(KEY_AND_BATCH, `They come ${n === 1 ? 'each time the main agent ends its turn' : `each time the main agent has ended ${n} more turns`}, with everything since the last one.`)
+  if (opts.hasProfile) // a profile's kinds may carry suggestions and answers as well as problems
+    out = out.replace('`send_note`: one verified problem per call.', '`send_note`: one note per call, a verified problem or a note of a kind your rules give for suggestions and answers.')
+  if (opts.hasProfile && !opts.judgingHasCodeChanges) out = out.replace(' (see "Code changes")', '')
+  if (opts.hasProfile) // a profile's rules say what the insideman may run (one for long GPU runs, say, may let it run nothing)
+    out = out.replace('run the tests yourself where that does not compete with the main agent\'s own runs, ', '')
+  return out
+}
+
+/** Looks up the superseded reply group id for an AssistantMessage render requestId (exact match or `<uuid>:<block>` / `<uuid>#<block>`). */
+export function supersededGroupOf(superseded: Readonly<Record<string, string>> | undefined, requestId: string): string | undefined {
+  if (!superseded || !requestId) return undefined
+  const direct = superseded[requestId]
+  if (direct) return direct
+  const sep = requestId.search(/[:#]/)
+  return sep > 0 ? superseded[requestId.slice(0, sep)] : undefined
+}
 
 export type ProfileKind = { name: string; wakes?: boolean; hint?: string }
 /** A rules profile's own note kinds (INSIDEMAN_PROFILE, its profile.json): they replace the default ones. */
@@ -382,10 +449,12 @@ export function composeInstructionsUpdate(charter: CharterEntry[], goal: Goal | 
 export function composeReviewerHandoff(p: {
   previousThreadId: string; transcriptPath: string; stateDir: string; ledger: LedgerEntry[]; maxChars: number
   notes: Note[]; charter: CharterEntry[]; goal: Goal | null
+  reason?: 'parallel' | 'rules'
 }): string {
+  const why = p.reason === 'rules' ? 'The reviewer rules were updated.' : 'The user changed your parallel-review mode.'
   const out = [
     '# Codex reviewer handoff', '',
-    `The user changed your parallel-review mode. You are the new designated Codex reviewer of the same main Claude session. The previous Codex thread ${p.previousThreadId} is retained on disk, but this thread has a new context.`,
+    `${why} You are the new designated Codex reviewer of the same main Claude session. The previous Codex thread ${p.previousThreadId} is retained on disk, but this thread has a new context.`,
     `The main transcript remains at ${p.transcriptPath || '(not available)'}. Read the relevant parts when needed to establish what happened before this handoff.`,
     'If you need evidence from the prior Codex review, consult that thread by ID. Do not replay its historical user messages as new requests or reuse its old standing-instruction permits.',
     `The existing note records, including their authors, evidence, statuses and main-agent replies, are in ${p.stateDir}/notes.json. Existing Codex-authored notes are yours to follow up; the Claude insideman's notes are not yours to retract or resolve. The note ids do not change.`,
@@ -446,6 +515,8 @@ export function composeInput(p: InputParts): string {
   return out.join('\n') + '\n'
 }
 
+export type RevisionOf = { finalId: string; noteIds: readonly string[] }
+
 export type ActivityParts = {
   fromStep: number
   toStep: number
@@ -456,7 +527,7 @@ export type ActivityParts = {
   replies: string[]
   feedback: string[]
   rows: string[]
-  final: { id: string; answer: string; goal: Goal | null; background?: readonly string[] } | null
+  final: { id: string; answer: string; goal: Goal | null; background?: readonly string[]; revisionOf?: RevisionOf | null } | null
 }
 
 /** One message to the resident insideman: what happened since the last one; FINAL when the main agent's turn ended. */
@@ -471,7 +542,12 @@ export function composeActivity(p: ActivityParts): string {
   if (p.replies.length) out.push('', "## The main agent's replies to your notes", '', ...p.replies)
   if (p.rows.length) out.push('', '## What happened', '', ...p.rows)
   if (p.final) {
-    out.push('', `## FINAL · final_id ${p.final.id}`, '', "The main agent ended its turn with this reply to the user:", '', p.final.answer.trim() || '(empty)')
+    const rev = p.final.revisionOf
+      ? ` · revision of ${p.final.revisionOf.finalId}${p.final.revisionOf.noteIds.length ? ` (addressing ${p.final.revisionOf.noteIds.join(', ')})` : ''}`
+      : ''
+    out.push('', `## FINAL · final_id ${p.final.id}${rev}`, '', "The main agent ended its turn with this reply to the user:", '', p.final.answer.trim() || '(empty)')
+    if (p.final.revisionOf)
+      out.push('', `This is a revision after ${p.final.revisionOf.finalId}: verify that the raised notes were fixed and check only for newly introduced material errors.`)
     if (p.final.background?.length)
       out.push('', 'It ended its turn with background work still running; its completion notice will bring the main agent back:', ...p.final.background.map(b => `- ${b}`))
     if (p.final.goal && p.final.goal.status === 'active') out.push('', `Judge the user's goal too: ${p.final.goal.condition}`)
@@ -480,6 +556,27 @@ export function composeActivity(p: ActivityParts): string {
     out.push('', 'This reports what happened; it is not a request. If nothing needs checking, answer ok.')
   }
   return out.join('\n') + '\n'
+}
+
+/** Hidden wake instructions attached to a post-turn wake prompt or returned as a synchronous Stop block. */
+export function composeWakeLines(p: {
+  keepGoing: boolean
+  atStop: boolean
+  noteIds: readonly string[]
+  goal?: { condition: string; reason?: string } | null
+}): string[] {
+  const ids = p.noteIds.join(', ')
+  const lines = [`From the insideman: ${p.keepGoing ? 'I checked your last reply.' : 'before this goes back to the user, I checked your last reply.'}${p.noteIds.length ? ` See ${ids} above.` : ''}`]
+  if (p.goal) lines.push(`The user's goal for this session is not met yet: ${p.goal.reason ?? ''}`, `Goal: ${p.goal.condition}`, 'Continue the work toward it.')
+  if (p.keepGoing) {
+    const ack = p.atStop ? 'Do not acknowledge or answer this message.' : 'Do not acknowledge or answer this message or the wake prompt.'
+    lines.push(`Verify each note. If one holds, act on it and carry on with your work. Handling a note is not a task to report on: do not end your turn after it unless the work itself is done. If none holds, call mcp__insideman__reply with verdict rebut for each, with your reason, and carry on with your work. ${ack}`)
+  } else if (p.atStop) {
+    lines.push('Verify each note. If one holds, fix the work, then write a complete, self-contained replacement reply starting with one short plain line summarizing what changed (for example, "Updated: ...") and seamlessly combining the fixes with everything from your earlier reply that still stands, so the user does not have to scroll back and piece messages together. If detailed content lives in a file or artifact, update that file or artifact and write a complete summary reply here. Do not acknowledge or answer this message, and do not mention the insideman or note IDs. If none holds, call mcp__insideman__reply with verdict rebut for each, then end your turn by giving your last reply again, unchanged.')
+  } else {
+    lines.push('Verify each note. If one holds, fix the work, then write a complete, self-contained replacement reply starting with one short plain line summarizing what changed (for example, "Updated: ...") and seamlessly combining the fixes with everything from your earlier reply that still stands, so the user does not have to scroll back and piece messages together. If detailed content lives in a file or artifact, update that file or artifact and write a complete summary reply here. Do not acknowledge or answer this message or the wake prompt, and do not mention the insideman or note IDs. If none holds, call mcp__insideman__reply with verdict rebut for each and end your turn without writing to the user.')
+  }
+  return lines
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}_]+/gu, ' ').trim()
@@ -587,7 +684,10 @@ export function isIgnored(n: Note): boolean {
 export const REPLY_HINT =
   '(Insideman notes come from the insideman that checks your work for the user. Verify each: if it holds, fix it; if not, call mcp__insideman__reply with the note id, verdict rebut and your reason. Do not mention the insideman to the user.)'
 
-export function formatNote(n: Note, nowStep: number, withHint = false): string {
+export const LATE_FINAL_HINT =
+  '(This note is about an earlier reply; the user has already sent a new message, so fix anything still broken and mention the correction briefly only if it still matters, then answer their current message.)'
+
+export function formatNote(n: Note, nowStep: number, withHint = false, lateAboutFinal = false): string {
   const kind = n.kind.replace(/_/g, ' ')
   const when = n.step === nowStep ? '' : `, from step ${n.step}`
   const lines = [`From the insideman (${n.id}, ${n.severity}, ${kind}${when}): ${n.claim.trim()}`, `Evidence: ${n.evidence.trim()}`]
@@ -595,6 +695,7 @@ export function formatNote(n: Note, nowStep: number, withHint = false): string {
     lines.push(n.reraiseIgnored ? `(Raised again: you neither answered nor acted on ${n.reraiseOf}.)` : `(Raised again after your answer to ${n.reraiseOf}, with evidence it did not cover.)`)
   const hint = KIND_HINTS.get(n.kind)
   if (hint) lines.push(hint)
+  if (lateAboutFinal && !NO_WAKE_KINDS.has(n.kind)) lines.push(LATE_FINAL_HINT)
   if (withHint) lines.push(REPLY_HINT)
   return lines.join('\n')
 }

@@ -126,9 +126,38 @@ def target_parallel_review(sess_dir):
     return parallel_review(sess_dir) if chosen is None else chosen
 
 
+def target_rules_hash(sess_dir):
+    """The short SHA-256 hash of the base reviewer rules last written for this session, if any."""
+    try:
+        with open(os.path.join(state_dir(sess_dir), "rules.json"), encoding="utf-8") as f:
+            value = json.load(f).get("rulesHash")
+        return value if isinstance(value, str) and value else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def rules_switch_pending(sess_dir):
+    """Whether an existing thread's recorded base-rules hash differs from the current target rules hash."""
+    target = target_rules_hash(sess_dir)
+    if not target:
+        return False
+    record = thread_record(sess_dir)
+    return bool(record.get("threadId") and record.get("rulesHash") != target)
+
+
 def check_attach(sess_dir):
-    if thread_record(sess_dir).get("handoffPending") or target_parallel_review(sess_dir) != parallel_review(sess_dir):
-        print("The Codex insideman is changing modes. Wait for its handoff to finish, then attach again.", file=sys.stderr)
+    record = thread_record(sess_dir)
+    parallel_pending = target_parallel_review(sess_dir) != parallel_review(sess_dir)
+    rules_pending = rules_switch_pending(sess_dir)
+    handoff_pending = bool(record.get("handoffPending"))
+    if handoff_pending or parallel_pending or rules_pending:
+        if not parallel_pending and (rules_pending or record.get("handoffReason") == "rules"):
+            print(
+                "The Codex insideman is updating to the new reviewer rules. Wait for its handoff to finish, then attach again.",
+                file=sys.stderr,
+            )
+        else:
+            print("The Codex insideman is changing modes. Wait for its handoff to finish, then attach again.", file=sys.stderr)
         return 1
     return 0
 

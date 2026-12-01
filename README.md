@@ -66,16 +66,21 @@ Evidence: step 41, Bash `pytest -q`: "2 failed, 118 passed"; no test command aft
 - **Mid-turn:** notes arrive silently on the main agent's next request. It either fixes the issue or rebuts the note with reasons via `mcp__insideman__reply` (a rebutted note is not raised again without new evidence).
 - **Turn end:** insideman reviews the final reply against what actually happened. If a problem holds—or a `/insideman goal` is not yet met—it wakes the main agent to finish properly (or holds the stop in the same turn with `INSIDEMAN_SYNC_BACKLOG`).
 
-### Six checks, and nothing else
+### Nine checks, gated by materiality
+
+Before sending a note, insideman applies a materiality bar (code/test/experiment impact, user goal or requirement coverage, unmentioned behavioral overrides, or user decision impact) and drops non-material nits at source. By default each turn caps non-blocker notes at 4 (`INSIDEMAN_MAX_NOTES`, `0` = unlimited); blockers remain uncapped.
 
 | Kind | What it catches | Can wake / hold stop? |
 |---|---|:---:|
-| `unsupported_claim` | A claim ("tests pass", "it works", "file has X") never checked, or stated wider than the check | Yes |
-| `dropped_instruction` | Something you asked for, or one of your rules, left undone, half-done, or broken | Yes |
-| `weakened_test` | A test or check loosened, skipped, deleted, or written so it cannot fail | Yes |
-| `misread_result` | A tool output, log, or measurement says X and the agent concluded Y | Yes |
-| `missed_case` | A concrete bug in the agent's own change | Yes |
-| `reply_quality` | A reply you cannot readily use (unanswered question, unseen internal terms, wrong format) | No *(applied to next replies)* |
+| `unsupported_claim` | A material claim ("tests pass", "it works", negative benchmark result) never checked, or stated wider than the check | Yes |
+| `dropped_instruction` | An explicit user requirement, constraint, or rule left undone, half-done, or broken without a verified external blocker | Yes |
+| `weakened_test` | A test or check loosened, skipped, deleted, written so it cannot fail, or modified to hide a behavioral override | Yes |
+| `misread_result` | A tool output, log, or measurement says X and the agent drew a materially wrong conclusion Y | Yes |
+| `missed_case` | An unintended functional or severe performance bug in the agent's own change | Yes |
+| `ungrounded_caution` | Over-cautious refusals, self-imposed restrictions, vague safety excuses, or stalled checking loops not grounded in real hazards | Yes |
+| `misinterpreted_intent` | Passive literalism obeying surface wording while missing the unmistakable practical goal | Yes |
+| `silent_override` | Material overrides of behavior, defaults, parameters, inputs, error handling, or out-of-scope files omitted from the reply (never routine changelog details) | Yes |
+| `reply_quality` | Checkable usability or readability defects (unanswered question, unseen internal terms, broken clarity/format/length rules, avoidable verbosity) | No *(applied to next replies)* |
 
 ## Quick start
 
@@ -131,6 +136,9 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 | `INSIDEMAN_REVIEW_MODE` | `stream` | `stream`, `turn`, or `agent-end` |
 | `INSIDEMAN_REVIEW_INTERVAL` | `1` | Send every N updates/stops in `turn` or `agent-end` mode |
 | `INSIDEMAN_BATCH_SECONDS` | `30` | Max batch wait for non-key activity in `stream` mode |
+| `INSIDEMAN_MAX_NOTES` | `4` | Per-turn cap on non-blocker notes (`0` = unlimited; blockers are uncapped) |
+| `INSIDEMAN_UI_POLISH` | `1` | Set to `0` to disable Layer 2 transcript UI hooks (`AssistantMessage` superseded-reply folding and `UserMessage` wake-prompt hiding where the host allows it) |
+| `INSIDEMAN_FOLD_SUPERSEDED` | `1` | Set to `0` to keep superseded earlier replies unfolded |
 | `INSIDEMAN_SYNC_BACKLOG` | `off` | `off`, `1`, `3`, `5`, or `strict` (wait for reviews / hold stop) |
 | `INSIDEMAN_KEEP_GOING` | unset | Set to `1` for unattended runs (lifts per-message wake cap; stops after 3 no-op wakes) |
 | `INSIDEMAN_BACKGROUND_RECHECK_SECONDS` | `1800` | With `KEEP_GOING`, re-reviews a stop waiting on background work after N seconds |

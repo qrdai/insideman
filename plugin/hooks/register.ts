@@ -13,6 +13,13 @@ import {
   COMMAND,
   COMMAND_ALIASES,
   COMMAND_NAMES,
+  MAX_NON_BLOCKER_DEFAULT,
+  resolveMaxNotes,
+  codexRulesOf,
+  protocolWithCodex,
+  renderResidentIo,
+  composeWakeLines,
+  supersededGroupOf,
   useCommandAliases,
   resolveModel,
   clip,
@@ -29,6 +36,7 @@ import {
   ledgerFromTranscript,
   NO_WAKE_KINDS,
   type ProfileKind,
+  type RevisionOf,
   useKinds,
   slugOf,
   projectKey,
@@ -42,7 +50,7 @@ import {
 
 type $T = EngineInterface
 
-const MAX_NON_BLOCKER = 0 // non-blocker notes per main turn; 0: no limit; a profile may set one
+const MAX_NON_BLOCKER = MAX_NON_BLOCKER_DEFAULT // non-blocker notes per main turn; 0: no limit (INSIDEMAN_MAX_NOTES / profile)
 const LEDGER_MAX_CHARS = 120_000 // the ledger as one message to the insideman; older entries stay on disk
 const BUFFER_MAX_CHARS = 1_000_000 // activity waiting to be sent (only piles up if the insideman cannot start); the oldest gives way to a pointer
 const FLUSH_MS = 1500 // a key moment goes this long after it, so the rows right after it go along
@@ -123,6 +131,8 @@ type FinalOpen = {
   overBackground?: boolean; stopWait?: boolean; decision?: { wake: boolean; text: string }
   waiting: Set<Cop>; judge: Cop | null; goalStatus?: string; goalReason?: string; cap?: { cancel: () => void } | null
   pair?: boolean // it went to two insidemen: one that cannot run leaves the review instead of holding it
+  revisionOf?: RevisionOf | null
+  assistantUuids?: string[]
 }
 
 function newFinal(id: string, turnSeq: number, answer: string, extra: Partial<FinalOpen> = {}): FinalOpen {
@@ -172,6 +182,13 @@ const S = {
   oldSettings: [] as string[], // copies of the authentication an older version left and that could not be emptied
   codexHome: '', // Codex's config and login folder: CODEX_HOME as user-level settings or the environment give it
   codexRules: '',
+  rulesHash: '', // short SHA-256 of S.rules for Claude system.md cache invalidation
+  codexRulesHash: '', // short SHA-256 of Codex base rules for thread rollover on resume
+  uiPolish: true, // INSIDEMAN_UI_POLISH=0 disables Layer 2 ui.render hooks
+  foldSuperseded: true, // INSIDEMAN_FOLD_SUPERSEDED=0 disables folding superseded earlier replies
+  wakeRevision: null as RevisionOf | null, // FINAL + notes that triggered the active/pending wake
+  wakeSupersededIds: null as string[] | null, // earlier reply assistant row UUIDs to fold once a wake writes a replacement
+  turnAssistantUuids: [] as string[], // assistant text row UUIDs from the final response of the current turn
   toolNames: new Map<string, string>(),
   step: 0,
   turnSeq: 0, // main turns started in this process: a final review wakes only if no turn started since
@@ -213,7 +230,7 @@ const S = {
   settingsAt: { claude: 0, codex: 0 } as Record<Cop, number>, // the insideman's model or effort last changed (/insideman model)
   ownerPid: '', // this Claude Code process: its inbox files are named for it
   hintSent: false, // the first note of this process carries how to handle notes
-  wakeContext: null as string | null, // the instruction that rides on the next wake prompt only
+  wakeContext: null as string | null, // pending idle wake instruction (delivered via $.session.append; tracks idle preemption)
   lastError: '',
   chain: Promise.resolve() as Promise<unknown>,
 }
@@ -249,6 +266,23 @@ function uuid(): string {
   b[8] = ((b[8] ?? 0) & 0x3f) | 0x80
   const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('')
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+
+async function sha256Hex(text: string, len = 16): Promise<string> {
+  const subtle = (globalThis.crypto as unknown as { subtle?: { digest: (alg: string, data: Uint8Array) => Promise<ArrayBuffer> } } | undefined)?.subtle
+  if (!subtle) throw new Error('insideman: Web Crypto subtle.digest is unavailable')
+  const buf = await subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, len)
+}
+
+async function markSuperseded($: $T, ids: readonly string[]): Promise<void> {
+  const first = ids[0]
+  if (!first) return
+  const { value: prev } = await $.state.get({ plugin: 'insideman', key: 'superseded' })
+  const next: Record<string, string> = { ...(prev ?? {}) }
+  for (const id of ids) next[id] = first
+  await $.state.set({ plugin: 'insideman', key: 'superseded' }, next)
+  $.ui.invalidate('ui.render')
 }
 
 async function readJson<T>($: $T, path: string, fallback: T): Promise<T> {
@@ -353,6 +387,9 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
   S.claudeBin = (S.notOwn.has('CLAUDE_CODE_EXECPATH') ? '' : await $.env.get('CLAUDE_CODE_EXECPATH')) || (own('INSIDEMAN_CLAUDE_BIN', await $.env.get('INSIDEMAN_CLAUDE_BIN'))) || ''
   S.debug = (own('INSIDEMAN_DEBUG', await $.env.get('INSIDEMAN_DEBUG'))) === '1'
   S.keepGoing = (own('INSIDEMAN_KEEP_GOING', await $.env.get('INSIDEMAN_KEEP_GOING'))) === '1'
+  S.uiPolish = (own('INSIDEMAN_UI_POLISH', await $.env.get('INSIDEMAN_UI_POLISH'))) !== '0'
+  S.foldSuperseded = S.uiPolish && (own('INSIDEMAN_FOLD_SUPERSEDED', await $.env.get('INSIDEMAN_FOLD_SUPERSEDED'))) !== '0'
+  const maxNotesEnv = own('INSIDEMAN_MAX_NOTES', await $.env.get('INSIDEMAN_MAX_NOTES'))
   const bgRecheck = Number(own('INSIDEMAN_BACKGROUND_RECHECK_SECONDS', await $.env.get('INSIDEMAN_BACKGROUND_RECHECK_SECONDS')))
   S.bgRecheckMs = Number.isFinite(bgRecheck) && bgRecheck > 0 ? bgRecheck * 1000 : BG_RECHECK_MS_DEFAULT
   const batch = Number(own('INSIDEMAN_BATCH_SECONDS', await $.env.get('INSIDEMAN_BATCH_SECONDS')))
@@ -364,6 +401,7 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
   S.profileDir = ((own('INSIDEMAN_PROFILE', await $.env.get('INSIDEMAN_PROFILE'))) ?? '').replace(/\/+$/, '')
   let judging = `${S.root}/prompts/insideman-system.md`
   let protocol = `${S.root}/prompts/main-protocol.md`
+  let profMaxNotes: number | undefined
   if (S.profileDir) {
     let prof: { kinds?: ProfileKind[]; maxNotesPerTurn?: number; tools?: string; reviewMode?: string; reviewInterval?: number; syncBacklog?: string | number }
     try {
@@ -375,7 +413,7 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
       return
     }
     if (prof.kinds?.length) useKinds(prof.kinds)
-    if (typeof prof.maxNotesPerTurn === 'number' && prof.maxNotesPerTurn >= 0) S.maxNotes = prof.maxNotesPerTurn
+    if (typeof prof.maxNotesPerTurn === 'number' && prof.maxNotesPerTurn >= 0) profMaxNotes = prof.maxNotesPerTurn
     if (typeof prof.tools === 'string' && /^[A-Za-z,]+$/.test(prof.tools)) S.profileTools = prof.tools
     // a profile may set the cadence; the environment's settings go over it
     cadence.mode ||= prof.reviewMode
@@ -384,28 +422,22 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
     judging = `${S.profileDir}/rules.md`
     if (await $.fs.exists(`${S.profileDir}/protocol.md`)) protocol = `${S.profileDir}/protocol.md`
   }
+  S.maxNotes = resolveMaxNotes(maxNotesEnv, profMaxNotes)
   if (cadence.mode === 'turn' || cadence.mode === 'agent-end') S.reviewMode = cadence.mode
   const interval = Number(cadence.interval)
   if (Number.isSafeInteger(interval) && interval >= 1) S.reviewInterval = interval
   const sync = String(cadence.sync ?? '').trim()
   S.syncBacklog = sync === 'strict' ? 'strict' : /^[1-9][0-9]*$/.test(sync) ? Number(sync) : 'off'
   const batchSecs = Math.round(S.batchMs / 1000)
-  let io = String(await $.fs.read(`${S.root}/prompts/io-resident.md`)).replace('about every 30 seconds', `about every ${batchSecs} seconds`)
-  // the cadence (turn, agent-end) says when activity comes instead of key moments and batches
-  const KEY_AND_BATCH = /They come at once at key moments \([^)]*\) and otherwise in batches about every \d+ seconds\./
-  const n = S.reviewInterval
-  if (S.reviewMode === 'turn')
-    io = io.replace(KEY_AND_BATCH, `They come ${n === 1 ? 'after each step' : `after every ${n} steps`} of the main agent (a step is one model response and its tool results; the end of its turn counts as a step), with everything since the last one.`)
-  if (S.reviewMode === 'agent-end')
-    io = io.replace(KEY_AND_BATCH, `They come ${n === 1 ? 'each time the main agent ends its turn' : `each time the main agent has ended ${n} more turns`}, with everything since the last one.`)
-  if (S.profileDir) // a profile's kinds may carry suggestions and answers as well as problems
-    io = io.replace('`send_note`: one verified problem per call.', '`send_note`: one note per call, a verified problem or a note of a kind your rules give for suggestions and answers.')
-  // a pointer to a section of insideman-system.md goes where a profile's rules have no such section
   const judgingText = String(await $.fs.read(judging))
-  if (S.profileDir && !judgingText.includes('## Code changes')) io = io.replace(' (see "Code changes")', '')
-  if (S.profileDir) // a profile's rules say what the insideman may run (one for long GPU runs, say, may let it run nothing)
-    io = io.replace('run the tests yourself where that does not compete with the main agent\'s own runs, ', '')
-  S.rules = String(await $.fs.read(judging)).trim() + '\n\n' + io.trim()
+  const io = renderResidentIo(String(await $.fs.read(`${S.root}/prompts/io-resident.md`)), {
+    batchSecs,
+    reviewMode: S.reviewMode,
+    reviewInterval: S.reviewInterval,
+    hasProfile: !!S.profileDir,
+    judgingHasCodeChanges: judgingText.includes('## Code changes'),
+  })
+  S.rules = judgingText.trim() + '\n\n' + io.trim()
   S.protocol = String(await $.fs.read(protocol))
   const pid = await cleanSh($, 'echo $PPID').catch(() => ({ stdout: '' })) // env execs sh: its parent is this process
   S.ownerPid = String(pid.stdout ?? '').trim().replace(/\D/g, '') || String(Date.now())
@@ -441,14 +473,8 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
   S.claudeEnv = { model: (own('INSIDEMAN_MODEL', await $.env.get('INSIDEMAN_MODEL'))) || undefined, effort: (own('INSIDEMAN_EFFORT', await $.env.get('INSIDEMAN_EFFORT'))) || undefined }
   S.home = home
   S.codexRules = codexRulesOf(S.rules)
-}
-
-/** The rules for a Codex insideman: it writes with its shell and patch tool, and has no tools named Bash, Edit or Write. */
-function codexRulesOf(rules: string): string {
-  return rules
-    .replace('First write down every problem you suspect: in a file in your working directory, with Bash (the Write and Edit tools cannot write there), or, without Bash, in your own reply text (weaker: a compaction of your context may drop it).', 'First write down every problem you suspect, in a file in your working directory.')
-    .replace('You may write only inside your own working directory (your cwd), with Bash, for your own notes and research.', 'You may write only inside your own working directory (your cwd), for your own notes and research.')
-    .replace('Without git or without Bash, read the changed files.', 'Without git, read the changed files.')
+  S.rulesHash = await sha256Hex(S.rules)
+  S.codexRulesHash = await sha256Hex(`${S.codexRules.trim()}\n\n${pairText('codex')}`)
 }
 
 /** For an insideman that runs beside another: how the other's notes reach it, and who judges the goal. */
@@ -660,6 +686,12 @@ async function bind($: $T): Promise<Sess> {
   S.keyCalls = new Set()
   S.finalOpen?.cap?.cancel()
   S.finalOpen = null
+  S.wakeContext = null
+  S.wakeRevision = null
+  S.wakeSupersededIds = null
+  S.lastTurnWasWake = false
+  S.lastTurnWasGoalWake = false
+  S.turnAssistantUuids = []
   S.crashes = { claude: 0, codex: 0 }
   S.step = sess.meta.lastStep
   await deliverPending($, sess) // notes from an insideman turn that ended while this session was not live
@@ -875,7 +907,7 @@ async function writeSystem($: $T, s: Sess, force: boolean): Promise<boolean> {
   // with a profile its rules are the standard, not files the main agent could write beside its workspace
   const files = S.profileDir ? [] : await rulesFiles($, s)
   const pair = codexOn(s) // beside a Codex insideman: said in the prompt (a key without it when alone, as before)
-  const key = JSON.stringify(['ledger-as-message', S.rules.length, charter, goal ? goal.condition : null, files, ...(pair ? ['pair:codex'] : [])])
+  const key = JSON.stringify(['ledger-as-message', S.rulesHash, charter, goal ? goal.condition : null, files, ...(pair ? ['pair:codex'] : [])])
   if (!force && key === s.meta.systemKey && (await $.fs.exists(`${stateOf(s)}/system.md`))) return false
   const system = composeSystem({
     rules: pair ? `${S.rules.trim()}\n\n${pairText('claude')}` : S.rules,
@@ -922,6 +954,7 @@ async function writeSystemCodex($: $T, s: Sess): Promise<void> {
     goal,
   })
   await $.fs.write(`${copDir(s, 'codex')}/system.md`, system)
+  await writeJson($, `${copDir(s, 'codex')}/rules.json`, { rulesHash: S.codexRulesHash })
   m.fileKey = key
   if (!m.threadId) {
     const t = await readJson<{ threadId?: string } | null>($, `${copDir(s, 'codex')}/thread.json`, null)
@@ -1047,7 +1080,7 @@ async function readBridge($: $T, s: Sess, cop: Cop, bridge: Bridge, stream: Asyn
 }
 
 type BridgeEvent =
-  | { event: 'ready'; session_id?: string; new?: boolean; fallback?: boolean; handoff?: string; handoffToken?: string }
+  | { event: 'ready'; session_id?: string; new?: boolean; fallback?: boolean; handoff?: string; handoffToken?: string; handoffReason?: string }
   | { event: 'tool'; name: string; input: Record<string, unknown> }
   | { event: 'turn_end'; cost?: number; is_error?: boolean; subtype?: string }
   | { event: 'compacted' }
@@ -1082,13 +1115,14 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
           // Old-parent tool events are handled on this same chain before ready. The bridge waits for this snapshot
           // and its completed turn, so none of the queued activity can get ahead of the replacement's context.
           const { key, charter } = await codexKey($, s)
+          const reason = ev.handoffReason === 'rules' ? 'rules' : 'parallel'
           const text = composeReviewerHandoff({ previousThreadId: ev.handoff, transcriptPath: s.meta.transcriptPath,
-            stateDir: stateOf(s), ledger: s.ledger, maxChars: LEDGER_MAX_CHARS, notes: s.notes, charter, goal: s.goal })
+            stateDir: stateOf(s), ledger: s.ledger, maxChars: LEDGER_MAX_CHARS, notes: s.notes, charter, goal: s.goal, reason })
           const fo = S.cur === s && S.finalOpen?.waiting.has('codex') ? S.finalOpen : null
           const finalText = fo ? composeActivity({ fromStep: S.step, toStep: S.step, mainRunning: S.mainRunning,
             catchUp: null, replies: [], feedback: [], rows: [], final: { id: fo.id, answer: fo.answer,
               goal: fo.judge === 'codex' || (fo.judge === null && finalJudge(s, [...fo.waiting]) === 'codex') ? s.goal : null,
-              background: S.background } }) : undefined
+              background: S.background, ...(fo.revisionOf ? { revisionOf: fo.revisionOf } : {}) } }) : undefined
           await writeJson($, `${copDir(s, cop)}/inbox/handoff-${ev.handoffToken}.json`, { type: 'handoff',
             threadId: m.threadId, handoffToken: ev.handoffToken, text, ...(fo ? { finalId: fo.id, finalText } : {}) })
           m.ledgerInConversation = true
@@ -1225,6 +1259,8 @@ async function onRow($: $T, row: RowInput): Promise<void> {
         S.stoppedSinceInput = false
         S.wakesThisInput = 0
         S.idleWakes = 0
+        S.wakeRevision = null
+        S.wakeSupersededIds = null
         S.crashes = { claude: 0, codex: 0 } // the user is back: a bridge that kept crashing gets another chance
         if (sess.goal) sess.goal.idleWakes = 0
       }
@@ -1262,7 +1298,7 @@ function scheduleFlush($: $T, key: boolean): void {
   })
 }
 
-type FinalSpec = { id: string; answer: string; background?: string[] }
+type FinalSpec = { id: string; answer: string; background?: string[]; revisionOf?: RevisionOf | null }
 
 const CATCH_UP = (s: Sess) =>
   `This main session started before you joined it. Its transcript so far is at ${s.meta.transcriptPath} (JSONL, oldest first). Read its recent part, at least everything since its last compaction, to learn what the user asked and what the main agent did and told the user. The ledger below holds every message the user typed in it.`
@@ -1342,7 +1378,7 @@ async function flushWith($: $T, sess: Sess, replies: string[], final: FinalSpec 
         replies,
         feedback: S.feedback[n.cop],
         rows: S.buffer,
-        final: n.gotFinal && final ? { id: final.id, answer: final.answer, goal: n.cop === judge ? sess.goal : null, background: final.background } : null,
+        final: n.gotFinal && final ? { id: final.id, answer: final.answer, goal: n.cop === judge ? sess.goal : null, background: final.background, ...(final.revisionOf ? { revisionOf: final.revisionOf } : {}) } : null,
       }),
     })
   }
@@ -1384,7 +1420,7 @@ async function leaveFinal($: $T, s: Sess, cop: Cop, always = false): Promise<voi
       fo.judge = next
       fo.waiting.add(next)
       S.feedback[next].push(`- The ${LABEL[cop]} insideman left the review of ${fo.id}, which it was to judge the user's goal in. Judge the goal for ${fo.id} yourself, and call final_review_done with final_id ${fo.id} again, with goal_status.`)
-      await flush($, { id: fo.id, answer: fo.answer, background: S.background }, [next], next)
+      await flush($, { id: fo.id, answer: fo.answer, background: S.background, ...(fo.revisionOf ? { revisionOf: fo.revisionOf } : {}) }, [next], next)
       return
     }
   }
@@ -1476,7 +1512,8 @@ async function onInsidemanTool($: $T, s: Sess, cop: Cop, name: string, input: Re
     }
     s.notes.push(n)
     if (live) {
-      if (await append($, formatNote(n, S.step, !S.hintSent && !S.profileDir))) {
+      const lateAboutFinal = raw.about_final_reply === true && !aboutFinal && !NO_WAKE_KINDS.has(raw.kind)
+      if (await append($, formatNote(n, S.step, !S.hintSent && !S.profileDir, lateAboutFinal))) {
         n.status = 'delivered'
         S.hintSent = true
       }
@@ -1550,7 +1587,7 @@ async function onInsidemanTool($: $T, s: Sess, cop: Cop, name: string, input: Re
       fo.reopened.add(cop)
       fo.dropped[cop] = 0
       S.feedback[cop].push(`- Your review of ${fo.id} stays open: the notes above were dropped, and only a note that reaches the main agent can wake it. Send one that is not dropped, or call final_review_done with final_id ${fo.id} again.`)
-      await flush($, { id: fo.id, answer: fo.answer, background: S.background }, [cop], fo.judge)
+      await flush($, { id: fo.id, answer: fo.answer, background: S.background, ...(fo.revisionOf ? { revisionOf: fo.revisionOf } : {}) }, [cop], fo.judge)
       return
     }
     if (isJudge) {
@@ -1646,14 +1683,17 @@ async function stopReview($: $T, e: { last_assistant_message?: string }): Promis
   if (!stopDue()) return null
   const answer = String(e.last_assistant_message ?? '')
   const id = `F${++sess.meta.finalSeq}`
-  const fo = newFinal(id, turn, answer, { stopWait: true })
+  const revisionOf = S.wakeRevision
+  S.wakeRevision = null
+  const assistantUuids = [...S.turnAssistantUuids]
+  const fo = newFinal(id, turn, answer, { stopWait: true, assistantUuids, ...(revisionOf ? { revisionOf } : {}) })
   try {
     const got = await inChain(async () => {
       S.flushTimer?.cancel()
       S.flushTimer = null
       S.flushDue = 0
       S.finalOpen = fo
-      const g = await flush($, { id, answer, background: S.background })
+      const g = await flush($, { id, answer, background: S.background, ...(revisionOf ? { revisionOf } : {}) })
       openFinal($, sess, fo, g)
       return g
     })
@@ -1665,6 +1705,7 @@ async function stopReview($: $T, e: { last_assistant_message?: string }): Promis
   // a decision made before the wait ended counts, whatever ended the wait
   if (!fo.decision?.wake) return null
   S.skipBoundaryCount = S.reviewMode === 'turn' // the update the main agent goes on from was counted at this stop
+  S.turnAssistantUuids = []
   return fo.decision.text
 }
 
@@ -1718,21 +1759,19 @@ async function afterFinalReview($: $T, s: Sess, fo: FinalOpen, goalStatus: strin
   }
   // The notes are already in the main conversation as hidden reminders; so is this instruction. The prompt
   // that wakes the main agent, which the user sees, is one line.
-  const ids = problems.map(n => n.id).join(', ')
-  // a long run has nobody to go back to: the reply is only checked
-  const lines = [`From the insideman: ${S.keepGoing ? 'I checked your last reply.' : 'before this goes back to the user, I checked your last reply.'}${problems.length ? ` See ${ids} above.` : ''}`]
-  if (goalWake && s.goal) lines.push(`The user's goal for this session is not met yet: ${s.goal.reason ?? ''}`, `Goal: ${s.goal.condition}`, 'Continue the work toward it.')
-  lines.push(
-    S.keepGoing
-      ? 'Verify each note. If one holds, act on it and carry on with your work. Handling a note is not a task to report on: do not end your turn after it unless the work itself is done. If none holds, call mcp__insideman__reply with verdict rebut for each, with your reason, and carry on with your work. Do not acknowledge or answer this message or the wake prompt.'
-      : 'Verify each note. If one holds, fix the work, then tell the user the corrected facts directly, as your own update. Do not acknowledge or answer this message or the wake prompt, and do not mention the insideman. If none holds, call mcp__insideman__reply with verdict rebut for each and end your turn without writing to the user.',
-  )
+  const noteIds = problems.map(n => n.id)
+  const ids = noteIds.join(', ')
+  const lines = composeWakeLines({
+    keepGoing: S.keepGoing,
+    atStop,
+    noteIds,
+    goal: goalWake && s.goal ? { condition: s.goal.condition, reason: s.goal.reason } : null,
+  })
+  const nextRevision: RevisionOf | null = noteIds.length ? { finalId: fo.id, noteIds } : null
   if (atStop) {
     // the waiting Stop returns this as its block: the main agent goes on in the same turn, with no prompt shown.
     // A turn a Stop hook sent back must end with a visible reply (else the engine asks for one), so a rebutted note
     // ends it with the last reply given again.
-    if (!S.keepGoing) lines[lines.length - 1] = 'Verify each note. If one holds, fix the work, then tell the user the corrected facts directly, as your own update. Do not acknowledge or answer this message, and do not mention the insideman. If none holds, call mcp__insideman__reply with verdict rebut for each, then end your turn by giving your last reply again, unchanged.'
-    else lines[lines.length - 1] = lines[lines.length - 1]!.replace('Do not acknowledge or answer this message or the wake prompt.', 'Do not acknowledge or answer this message.')
     fo.decision = { wake: true, text: lines.join('\n') } // before any await: the Stop reads it when its wait ends
     S.wakesThisInput++
     if (goalWake && s.goal) {
@@ -1741,27 +1780,41 @@ async function afterFinalReview($: $T, s: Sess, fo: FinalOpen, goalStatus: strin
     }
     S.lastTurnWasGoalWake = goalWake
     S.lastTurnWasWake = true
+    S.wakeRevision = nextRevision
+    S.wakeSupersededIds = null
     S.blockMark = S.toolCallsThisTurn
     pushBuffer([`[step ${S.step}] (the insideman sent the main agent back to work at its stop${ids ? `, about ${ids}` : ''}${goalWake ? '; goal not met' : ''})`])
     await markReviewed($, s, fo, fo.decision)
     updateStatus($)
     return
   }
-  S.wakeContext = lines.join('\n') // attached to the wake prompt by the prompt.submit hook, so it rides on nothing else
+  const wakeText = lines.join('\n')
   S.wakesThisInput++
   if (goalWake && s.goal) {
     s.goal.wakes++
     await saveGoal($, s)
   }
+  if (S.turnSeq !== fo.turnSeq || S.mainRunning || S.stoppedSinceInput || S.disabled) {
+    updateStatus($)
+    return
+  }
+  S.wakeContext = wakeText // tracks pending idle wake until turn.start or idle preemption
   S.lastTurnWasGoalWake = goalWake
   S.lastTurnWasWake = true
+  S.wakeRevision = nextRevision
+  S.wakeSupersededIds = !S.keepGoing && noteIds.length > 0 && fo.assistantUuids?.length ? [...fo.assistantUuids] : null
   pushBuffer([`[step ${S.step}] (the insideman woke the main agent${ids ? ` about ${ids}` : ''}${goalWake ? '; goal not met' : ''})`])
+  // Claude Code 2.1.333 skips a plugin's own prompt.submit hook (same-plugin re-entry guard) and PromptSubmitArgs
+  // omits `context`, so deliver the wake instruction directly as a hidden plugin_note reminder right before the wake.
+  await append($, wakeText)
   const visible = problems.length ? `From the insideman: check ${ids}.` : 'From the insideman: the goal is not met yet; carry on.'
   const sent = await $.prompt.submit({ text: visible }).catch(err => ({ drop: String(err) }))
   if (sent && 'drop' in sent && sent.drop) {
     S.wakeContext = null
     S.lastTurnWasWake = false
     S.lastTurnWasGoalWake = false
+    S.wakeRevision = null
+    S.wakeSupersededIds = null
     log($, `wake dropped: ${sent.drop}`)
   }
   updateStatus($)
@@ -1854,14 +1907,29 @@ function noteLine(n: Note, withAuthor = false): string {
 /** The explicit session choice wins over the initial environment. An existing thread's mode is its effective mode. */
 async function codexParallelState($: $T, sess: Sess) {
   const dir = copDir(sess, 'codex')
-  const saved = await readJson<{ threadId?: string; parallelReview?: boolean; handoffPending?: boolean } | null>($, `${dir}/thread.json`, null)
+  const saved = await readJson<{ threadId?: string; parallelReview?: boolean; handoffPending?: boolean; handoffReason?: string; rulesHash?: string } | null>($, `${dir}/thread.json`, null)
   const request = await readJson<{ enabled?: boolean } | null>($, `${dir}/parallel.json`, null)
+  const rulesFile = await readJson<{ rulesHash?: string } | null>($, `${dir}/rules.json`, null)
   const chosen = typeof request?.enabled === 'boolean' ? request.enabled : undefined
   const existing = await $.fs.exists(`${dir}/thread.json`)
-  const effective = existing ? typeof saved?.threadId === 'string' && !!saved.threadId && saved.parallelReview === true : chosen ?? S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW === '1'
+  const hasThread = typeof saved?.threadId === 'string' && !!saved.threadId
+  const effective = existing ? hasThread && saved.parallelReview === true : chosen ?? S.codexEnv.INSIDEMAN_CODEX_PARALLEL_REVIEW === '1'
   const target = chosen ?? effective
+  const parallelPending = existing && target !== effective
+  const targetRulesHash = S.codexRulesHash || (typeof rulesFile?.rulesHash === 'string' && rulesFile.rulesHash ? rulesFile.rulesHash : '')
+  const rulesPending = Boolean(existing && hasThread && targetRulesHash && saved?.rulesHash !== targetRulesHash)
   const handoff = saved?.handoffPending === true
-  return { existing, effective, target, handoff, pending: existing && (target !== effective || handoff) }
+  const handoffReason = typeof saved?.handoffReason === 'string' ? saved.handoffReason : undefined
+  return {
+    existing,
+    effective,
+    target,
+    parallelPending,
+    rulesPending,
+    handoff,
+    handoffReason,
+    pending: existing && (parallelPending || rulesPending || handoff),
+  }
 }
 
 async function statusText($: $T, sess: Sess): Promise<string> {
@@ -1878,7 +1946,11 @@ async function statusText($: $T, sess: Sess): Promise<string> {
   if (cops.includes('codex')) {
     const c = lane(sess, 'codex') as CodexMeta
     const parallel = await codexParallelState($, sess)
-    const mode = `${parallel.effective ? 'on' : 'off'}${parallel.target !== parallel.effective ? ` (switching to ${parallel.target ? 'on' : 'off'})` : parallel.handoff ? ' (handoff in progress)' : ''}`
+    const pendingNotes: string[] = []
+    if (parallel.parallelPending) pendingNotes.push(`switching to ${parallel.target ? 'on' : 'off'}`)
+    if (parallel.rulesPending) pendingNotes.push('updating reviewer rules')
+    if (!pendingNotes.length && parallel.handoff) pendingNotes.push(parallel.handoffReason === 'rules' ? 'rules update handoff in progress' : 'handoff in progress')
+    const mode = `${parallel.effective ? 'on' : 'off'}${pendingNotes.length ? ` (${pendingNotes.join('; ')})` : ''}`
     lines.push(`Codex insideman ${c.threadId || '(no thread yet)'} · ${state('codex')} · ${modelOf(sess, 'codex').model}, effort ${modelOf(sess, 'codex').effort} · parallel review ${mode} · ${c.rounds} rounds`)
   } else if (selected(sess).includes('codex')) {
     lines.push('Codex insideman: no working sandbox (bwrap, socat), so it cannot run. See install.sh')
@@ -2003,7 +2075,15 @@ async function runCommand($: $T, args: string): Promise<string> {
     if (!activeCops(sess).includes(cop)) return `This session does not use the ${LABEL[cop]} insideman (/insideman use ${cop} or both).`
     const attached = await attachedPid($, sess, cop)
     if (attached) return `The ${LABEL[cop]} insideman's session is already open in another terminal (process ${attached}).`
-    if (cop === 'codex' && (await codexParallelState($, sess)).pending) return 'The Codex insideman is changing modes. Wait for its handoff to finish, then attach again.'
+    if (cop === 'codex') {
+      const parallel = await codexParallelState($, sess)
+      if (parallel.pending) {
+        if (!parallel.parallelPending && (parallel.rulesPending || parallel.handoffReason === 'rules')) {
+          return 'The Codex insideman is updating to the new reviewer rules. Wait for its handoff to finish, then attach again.'
+        }
+        return 'The Codex insideman is changing modes. Wait for its handoff to finish, then attach again.'
+      }
+    }
     const container = (own('INSIDEMAN_CONTAINER', await $.env.get('INSIDEMAN_CONTAINER'))) ?? '' // Claude Code inside a Docker container: its name
     const args = `${sess.id} ${cop}` // named: a terminal elsewhere may default to the other one
     const q = (v: string) => (/^[A-Za-z0-9_./:@%+=-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`) // a path may hold spaces
@@ -2067,7 +2147,13 @@ async function parallelCommand($: $T, sess: Sess, arg: string): Promise<string> 
   const usage = 'Usage: /insideman parallel on|off (or /insideman parallel to show the mode)'
   const before = await codexParallelState($, sess)
   const name = (enabled: boolean) => enabled ? 'on' : 'off'
-  if (!arg) return `Codex parallel review ${name(before.effective)}${before.target !== before.effective ? ` (switching to ${name(before.target)})` : before.handoff ? ' (handoff in progress)' : ''}.\n${usage}`
+  if (!arg) {
+    const pendingNotes: string[] = []
+    if (before.parallelPending) pendingNotes.push(`switching to ${name(before.target)}`)
+    if (before.rulesPending) pendingNotes.push('updating reviewer rules')
+    if (!pendingNotes.length && before.handoff) pendingNotes.push(before.handoffReason === 'rules' ? 'rules update handoff in progress' : 'handoff in progress')
+    return `Codex parallel review ${name(before.effective)}${pendingNotes.length ? ` (${pendingNotes.join('; ')})` : ''}.\n${usage}`
+  }
   if (arg !== 'on' && arg !== 'off') return usage
   const holder = await otherBridgeOwner($, sess, 'codex')
   if (holder) return `This session's Codex insideman is driven by another Claude Code window (process ${holder}): change it there.`
@@ -2092,8 +2178,13 @@ async function parallelCommand($: $T, sess: Sess, arg: string): Promise<string> 
   if (!codexOn(sess)) return `Codex parallel review ${arg} for this session. It applies when you use the Codex insideman.`
   if (S.disabled) return `Codex parallel review ${arg} requested. The insideman is paused; /insideman on resumes it.`
   if (!after.existing) return `Codex parallel review ${arg} for this session. Its first reviewer uses this mode.`
-  if (!after.pending) return `Codex parallel review ${arg}${before.target !== before.effective && enabled === before.effective ? '. The pending mode change was cancelled' : ' (no change)'}.`
-  if (after.handoff && after.target === after.effective) return `Codex parallel review ${arg}. The new reviewer is receiving its handoff context; no additional replacement was requested.`
+  if (!after.parallelPending && !after.handoff) {
+    const modeMsg = before.parallelPending && enabled === before.effective ? '. The pending mode change was cancelled' : ' (no change)'
+    return after.rulesPending
+      ? `Codex parallel review ${arg}${modeMsg}. A reviewer rules update is still pending.`
+      : `Codex parallel review ${arg}${modeMsg}.`
+  }
+  if (after.handoff && !after.parallelPending) return `Codex parallel review ${arg}. The new reviewer is receiving its handoff context; no additional replacement was requested.`
   if (await attachedPid($, sess, 'codex')) return `Codex parallel review ${arg} requested. It changes after you leave the attached reviewer.`
   return `Codex parallel review ${arg} requested. The reviewer finishes its current turn, then a new reviewer thread takes over this Claude session. Its notes, instructions and queued activity are kept. Check /insideman for the effective mode.`
 }
@@ -2178,14 +2269,6 @@ async function modelCommand($: $T, sess: Sess, toks: string[]): Promise<string> 
 
 const USAGE =
   'Usage: /insideman [--global] <words> (straight to the insideman; the main agent does not see it; a standing instruction in it may be kept for this project, or for every session with --global) | status | list | remember [--global|--session] <standing instruction> | forget <id> | goal <condition>|clear | attach [claude|codex] | off | on | use claude|codex|both (which insideman this session uses) | parallel [on|off] (Codex subagents in this session) | model [claude|codex] [<model>] [<effort>]|default (the model and effort for this session) | claude <words> / codex <words> (which one to talk to)'
-
-/** The main agent's insideman section when a Codex insideman is in use (a profile's own protocol text is left as it is). */
-function protocolWithCodex(protocol: string, withClaude: boolean): string {
-  return protocol
-    .replace('The user has an insideman: a second Claude session that watches this session for the user and checks your work.', withClaude
-      ? 'The user has insidemen: two other agent sessions (one Claude, one Codex) that watch this session for the user and check your work. "The insideman" below means either.'
-      : 'The user has an insideman: a Codex session that watches this session for the user and checks your work.')
-}
 
 function composeDirect(text: string): string {
   return `# From the user, directly to you\n\nThe user wrote this to you through /insideman. The main agent does not see it. Answer with reply_to_user.\n\n${text}`
@@ -2299,8 +2382,10 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (S.active && e.agentId === undefined) {
       S.mainRunning = true
+      S.wakeContext = null
       S.turnSeq++
       S.toolCallsThisTurn = 0
+      S.turnAssistantUuids = []
       S.skipBoundaryCount = false
       S.background = []
       S.finalOpen?.cap?.cancel()
@@ -2325,10 +2410,26 @@ export const register: Register = on => {
       S.mainRunning = false
       const wasGoalWake = S.lastTurnWasGoalWake
       const wasWake = S.lastTurnWasWake
+      const revisionOf = S.wakeRevision
+      const supersededIds = S.wakeSupersededIds
+      const assistantUuids = [...S.turnAssistantUuids]
       S.lastTurnWasGoalWake = false
       S.lastTurnWasWake = false
+      S.wakeRevision = null
+      S.wakeSupersededIds = null
       const answer = e.reason === 'answer' && !e.isAborted ? e.answer : null
       const endedTurn = S.turnSeq
+      const allRebutted = Boolean(
+        revisionOf?.noteIds.length &&
+        S.cur &&
+        revisionOf.noteIds.every(id => {
+          const n = S.cur!.notes.find(x => x.id === id)
+          return n?.status === 'retracted' || n?.reply?.verdict === 'rebut' || n?.reply?.verdict === 'rejected'
+        }),
+      )
+      if (wasWake && !S.keepGoing && S.foldSuperseded && answer !== null && answer.trim().length > 0 && !allRebutted && supersededIds?.length) {
+        await markSuperseded($, supersededIds).catch(() => undefined)
+      }
       enqueue(async () => {
         // after the turn's own rows went through the chain, so its tool calls are counted; after a blocked stop,
         // what counts is the work done since the block
@@ -2357,9 +2458,9 @@ export const register: Register = on => {
           S.flushDue = 0
           const s = S.cur
           const id = `F${++s.meta.finalSeq}`
-          const fo = newFinal(id, endedTurn, answer)
+          const fo = newFinal(id, endedTurn, answer, { assistantUuids, ...(revisionOf ? { revisionOf } : {}) })
           S.finalOpen = fo
-          openFinal($, s, fo, await flush($, { id, answer, background: S.background }))
+          openFinal($, s, fo, await flush($, { id, answer, background: S.background, ...(revisionOf ? { revisionOf } : {}) }))
           if (S.keepGoing && S.background.length) armBackgroundRecheck($, endedTurn, answer)
         }
       })
@@ -2372,7 +2473,16 @@ export const register: Register = on => {
     // blank its arguments so what the user tells the insideman never reaches the main agent.
     const masked = S.active && e.agentId === undefined ? maskInsidemanCommand(e.message) : null
     const stored = await next(masked ? { ...e, message: masked } : e)
-    if (S.active && e.agentId === undefined && !('deny' in stored && stored.deny)) {
+    if (S.active && e.agentId === undefined && !('deny' in stored && stored.deny) && stored.message) {
+      if (e.door === 'tool-result') {
+        S.turnAssistantUuids = []
+      } else if (e.door === 'response') {
+        const blocks = stored.message.content as readonly { type?: string; text?: unknown }[]
+        const hasTool = blocks.some(b => b.type === 'tool_use' || b.type === 'server_tool_use')
+        const hasText = blocks.some(b => b.type === 'text' && String(b.text ?? '').trim().length > 0)
+        if (hasTool) S.turnAssistantUuids = []
+        else if (hasText && stored.uuid) S.turnAssistantUuids.push(stored.uuid)
+      }
       const row: RowInput = {
         door: e.door,
         origin: e.origin as RowInput['origin'],
@@ -2383,16 +2493,30 @@ export const register: Register = on => {
     return stored
   }).catch(($, e, next) => next(e))
 
-  // The wake instruction travels as context of the wake prompt itself: if that prompt is dropped, so is the
-  // instruction, and it can never ride on a message the user sends.
+  // Manage pending idle wake state on prompt submission. Live Claude Code 2.1.333 skips same-plugin prompt.submit
+  // hooks (re-entry guard), so afterFinalReview delivers the wake instruction via $.session.append instead.
   on('prompt.submit', async ($, e, next) => {
     const o = e.origin as { kind?: string; name?: string }
-    if (S.active && S.wakeContext && o.kind === 'plugin' && o.name === PLUGIN) {
-      const ctx = S.wakeContext
+    if (S.active && o.kind === 'plugin' && o.name === PLUGIN) {
+      // If a host or test dispatches insideman's own prompt here, drop a stale wake that was already preempted while
+      // idle, and otherwise pass through without re-attaching wakeContext (avoiding double injection).
+      if (!S.wakeContext) return { drop: 'wake preempted' }
       S.wakeContext = null
-      return next({ ...e, context: [...(e.context ?? []), ctx] })
+      return next(e)
     }
-    return next(e)
+    // Only cancel pending idle wake state when a non-insideman prompt actually enters while idle (!S.mainRunning &&
+    // !e.turnId && !e.wait). Never wipe active wake/goal state mid-turn on queued waiting prompts, task notifications,
+    // or another plugin's mid-turn submission.
+    const wasIdle = S.active && !S.mainRunning && !e.turnId && !e.wait
+    const res = await next(e)
+    if (wasIdle && !('drop' in res && res.drop)) {
+      S.wakeContext = null
+      S.wakeRevision = null
+      S.wakeSupersededIds = null
+      S.lastTurnWasWake = false
+      S.lastTurnWasGoalWake = false
+    }
+    return res
   }).catch(($, e, next) => next(e))
 
   on('prompt.compose', async ($, e, next) => {
@@ -2413,6 +2537,72 @@ export const register: Register = on => {
     if (e.props.tool !== 'mcp__insideman__reply' || e.props.isExpanded) return next(e)
     const { Box } = $.ui.resolve(e)
     return h(Box, null) as RenderElement
+  })
+  // Synthetic wake prompts ("From the insideman: check cN.") are hidden when the host invokes this hook; ctrl+o or
+  // --verbose reveals them. Note: Claude Code 2.1.333 skips same-plugin UserMessage ui.render hooks for a plugin's
+  // own $.prompt.submit calls (re-entry guard), so on 2.1.333 the one-line wake prompt stays visible while this hook
+  // remains ready for hosts/versions without that restriction.
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    const o = e.props.origin as { kind?: string; name?: string } | undefined
+    if (!S.active || !S.uiPolish || e.props.isExpanded || o?.kind !== 'plugin' || o?.name !== PLUGIN) return next(e)
+    const { Box } = $.ui.resolve(e)
+    return h(Box, null) as RenderElement
+  })
+  // When a post-turn wake writes a self-contained replacement reply, fold the superseded earlier reply into a dim
+  // clickable toggle so the user reads one complete reply while keeping the earlier draft one click away.
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    if (!S.active || !S.foldSuperseded || e.props.isSummary) return next(e)
+    const { value: superseded } = await $.state.get({ plugin: 'insideman', key: 'superseded' })
+    const groupId = supersededGroupOf(superseded, e.requestId)
+    if (!groupId) return next(e)
+    const { value: expanded } = await $.state.get({ plugin: 'insideman', key: 'expanded', id: groupId })
+    const isExpanded = expanded === true
+    const { Box, Button, Text } = $.ui.resolve(e)
+    // Always draw the toggle for the primary row (e.requestId === groupId) even when isFirstOfReply is false (e.g.,
+    // a post-tool final reply); only use isFirstOfReply / block index 0 to deduplicate sub-blocks (<groupId>:N/#N).
+    const isSubBlock = e.requestId.startsWith(`${groupId}:`) || e.requestId.startsWith(`${groupId}#`)
+    const showToggle =
+      e.requestId === groupId ||
+      (isSubBlock && (e.props.isFirstOfReply || e.requestId === `${groupId}:0` || e.requestId === `${groupId}#0`))
+    if (!isExpanded) {
+      if (!showToggle) return h(Box, null) as RenderElement
+      const label = '▸ Earlier reply replaced below (click to expand)'
+      return h(
+        Button,
+        {
+          key: `insideman:fold:${groupId}`,
+          plain: true,
+          dimColor: true,
+          label,
+          onPress: async () => {
+            await $.state.set({ plugin: 'insideman', key: 'expanded', id: groupId }, true)
+            $.ui.invalidate('ui.render')
+          },
+        },
+        h(Text, { dimColor: true }, label),
+      ) as RenderElement
+    }
+    if (!showToggle) return next(e)
+    const collapseLabel = '▾ Collapse earlier reply'
+    return h(
+      Box,
+      { flexDirection: 'column' },
+      h(
+        Button,
+        {
+          key: `insideman:fold:${groupId}`,
+          plain: true,
+          dimColor: true,
+          label: collapseLabel,
+          onPress: async () => {
+            await $.state.set({ plugin: 'insideman', key: 'expanded', id: groupId }, false)
+            $.ui.invalidate('ui.render')
+          },
+        },
+        h(Text, { dimColor: true }, collapseLabel),
+      ),
+      await next(e),
+    ) as RenderElement
   })
 
   on('tool.call', { tool: 'mcp__insideman__reply' }, async ($, e) => {

@@ -27,7 +27,17 @@ BACKEND = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else "claude"  # whic
 LANE_DIR = os.path.join(SESS_DIR, "state", *(["codex"] if BACKEND == "codex" else []))  # its inbox, lock, permit
 PARENT_ONLY = BACKEND == "codex" and len(sys.argv) > 5 and sys.argv[5] == "parent-only"
 
-KINDS = ["unsupported_claim", "dropped_instruction", "weakened_test", "misread_result", "missed_case", "reply_quality"]
+KINDS = [
+    "unsupported_claim",
+    "dropped_instruction",
+    "weakened_test",
+    "misread_result",
+    "missed_case",
+    "reply_quality",
+    "ungrounded_caution",
+    "misinterpreted_intent",
+    "silent_override",
+]
 PROFILE = bool(len(sys.argv) > 3 and sys.argv[3])
 if PROFILE:
     with open(sys.argv[3], encoding="utf-8") as _f:
@@ -42,9 +52,10 @@ TOOLS = [
                 "give for suggestions and answers. One note per call. The mod may drop a note that has no evidence or "
                 "repeats an open or rebutted note; the next activity message says what became of it and gives its id."
             ) if PROFILE else (
-                "Send one note to the main agent: a problem you verified in what it did or told the user. One problem "
-                "per note. The mod may drop a note that has no evidence or repeats an open or rebutted note; the next "
-                "activity message says what became of it and gives its id."
+                "Send one note to the main agent: a material problem you verified in what it did or told the user "
+                "(drop non-material nits before calling). One problem per note. The mod may drop a note that has no "
+                "evidence, repeats an open or rebutted note, or exceeds the per-turn budget; the next activity message "
+                "says what became of it and gives its id."
             )
         ),
         "inputSchema": {

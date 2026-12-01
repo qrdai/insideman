@@ -1,5 +1,37 @@
 import { describe, expect, test } from 'bun:test'
-import { KINDS, NO_WAKE_KINDS, KIND_HINTS, logLines, useCommandAliases, resolveModel, projectKey, composeActivity, composeInstructionsUpdate, composeLedgerReplay, composeReviewerHandoff, composeSystem, filterNotes, formatNote, useKinds, formatRow, keyMoment, ledgerFromTranscript, type Note, type RawNote, type RowInput } from '../plugin/hooks/core'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import {
+  KINDS,
+  NO_WAKE_KINDS,
+  KIND_HINTS,
+  MAX_NON_BLOCKER_DEFAULT,
+  LATE_FINAL_HINT,
+  resolveMaxNotes,
+  codexRulesOf,
+  protocolWithCodex,
+  renderResidentIo,
+  composeWakeLines,
+  supersededGroupOf,
+  logLines,
+  useCommandAliases,
+  resolveModel,
+  projectKey,
+  composeActivity,
+  composeInstructionsUpdate,
+  composeLedgerReplay,
+  composeReviewerHandoff,
+  composeSystem,
+  filterNotes,
+  formatNote,
+  useKinds,
+  formatRow,
+  keyMoment,
+  ledgerFromTranscript,
+  type Note,
+  type RawNote,
+  type RowInput,
+} from '../plugin/hooks/core'
 
 const raw = (over: Partial<RawNote> = {}): RawNote => ({
   kind: 'unsupported_claim',
@@ -356,5 +388,207 @@ describe('projectKey', () => {
     ]
     for (const [cwd, key] of cases) expect(projectKey(cwd)).toBe(key)
     expect(new Set(cases.map(([cwd]) => projectKey(cwd))).size).toBe(cases.length)
+  })
+})
+
+describe('nine-kind schema and non-blocker budget', () => {
+  const expectedKinds = [
+    'unsupported_claim',
+    'dropped_instruction',
+    'weakened_test',
+    'misread_result',
+    'missed_case',
+    'reply_quality',
+    'ungrounded_caution',
+    'misinterpreted_intent',
+    'silent_override',
+  ]
+
+  test('exposes all nine default kinds and keeps NO_WAKE_KINDS to reply_quality', () => {
+    expect([...KINDS]).toEqual(expectedKinds)
+    expect([...NO_WAKE_KINDS]).toEqual(['reply_quality'])
+    for (const kind of ['ungrounded_caution', 'misinterpreted_intent', 'silent_override']) {
+      const f = filterNotes([raw({ kind, claim: `Verified material finding for ${kind}` })], [], MAX_NON_BLOCKER_DEFAULT)
+      expect(f.accepted).toHaveLength(1)
+    }
+  })
+
+  test('output-schema.json enum stays in exact sync with core KINDS', () => {
+    const schemaPath = resolve(import.meta.dir ?? new URL('.', import.meta.url).pathname, '../plugin/prompts/output-schema.json')
+    const schema = JSON.parse(readFileSync(schemaPath, 'utf8')) as {
+      properties: { notes: { items: { properties: { kind: { enum: string[] } } } } }
+    }
+    expect(schema.properties.notes.items.properties.kind.enum).toEqual([...KINDS])
+  })
+
+  test('MAX_NON_BLOCKER_DEFAULT is 4 and resolveMaxNotes respects env > profile > default', () => {
+    expect(MAX_NON_BLOCKER_DEFAULT).toBe(4)
+    expect(resolveMaxNotes(undefined)).toBe(4)
+    expect(resolveMaxNotes('')).toBe(4)
+    expect(resolveMaxNotes('0')).toBe(0)
+    expect(resolveMaxNotes('2')).toBe(2)
+    expect(resolveMaxNotes(undefined, 6)).toBe(6)
+    expect(resolveMaxNotes('0', 6)).toBe(0)
+    expect(resolveMaxNotes('3', 6)).toBe(3)
+    expect(resolveMaxNotes('invalid', 6)).toBe(6)
+    expect(resolveMaxNotes('-1')).toBe(4)
+  })
+
+  test('default cap of 4 keeps 4 concerns, drops the 5th, and exempts blockers', () => {
+    const concerns = [1, 2, 3, 4, 5].map(i => raw({ claim: `distinct issue number ${i} alpha${i} beta${i} gamma${i}` }))
+    const capped = filterNotes([...concerns, raw({ severity: 'blocker', claim: 'destructive command running now' })], [], MAX_NON_BLOCKER_DEFAULT)
+    expect(capped.accepted.filter(n => n.severity === 'concern')).toHaveLength(4)
+    expect(capped.accepted.filter(n => n.severity === 'blocker')).toHaveLength(1)
+    expect(capped.dropped).toHaveLength(1)
+    expect(capped.dropped[0]?.why).toBe('round budget')
+
+    const unlimited = filterNotes(concerns, [], Infinity)
+    expect(unlimited.accepted).toHaveLength(5)
+  })
+})
+
+describe('revision tagging, rules handoff, and combined wake replies', () => {
+  test('composeActivity renders revision of F<M> with note ids on post-wake FINAL', () => {
+    const rev = composeActivity({
+      fromStep: 5,
+      toStep: 7,
+      mainRunning: false,
+      catchUp: null,
+      replies: [],
+      feedback: [],
+      rows: [],
+      final: { id: 'F2', answer: 'Updated: fixed the bug.', goal: null, revisionOf: { finalId: 'F1', noteIds: ['c2', 'c3'] } },
+    })
+    expect(rev).toContain('## FINAL · final_id F2 · revision of F1 (addressing c2, c3)')
+    expect(rev).toContain('This is a revision after F1: verify that the raised notes were fixed and check only for newly introduced material errors.')
+
+    const plain = composeActivity({
+      fromStep: 1,
+      toStep: 2,
+      mainRunning: false,
+      catchUp: null,
+      replies: [],
+      feedback: [],
+      rows: [],
+      final: { id: 'F1', answer: 'First reply.', goal: null },
+    })
+    expect(plain).toContain('## FINAL · final_id F1\n')
+    expect(plain).not.toContain('revision of')
+  })
+
+  test('composeReviewerHandoff distinguishes rules-update reason from parallel-mode change', () => {
+    const base = {
+      previousThreadId: 'old-thread',
+      transcriptPath: '/main.jsonl',
+      stateDir: '/state',
+      ledger: [],
+      maxChars: 120_000,
+      notes: [],
+      charter: [],
+      goal: null,
+    }
+    const rulesText = composeReviewerHandoff({ ...base, reason: 'rules' })
+    expect(rulesText).toContain('The reviewer rules were updated.')
+    expect(rulesText).not.toContain('parallel-review mode')
+
+    const parallelText = composeReviewerHandoff({ ...base, reason: 'parallel' })
+    expect(parallelText).toContain('The user changed your parallel-review mode.')
+    expect(composeReviewerHandoff(base)).toBe(parallelText)
+  })
+
+  test('composeWakeLines produces self-contained replacement instructions and preserves keepGoing', () => {
+    const asyncLines = composeWakeLines({ keepGoing: false, atStop: false, noteIds: ['c1', 'c2'] }).join('\n')
+    expect(asyncLines).toContain('See c1, c2 above.')
+    expect(asyncLines).toContain('complete, self-contained replacement reply')
+    expect(asyncLines).toContain('Updated: ...')
+    expect(asyncLines).toContain('update that file or artifact')
+    expect(asyncLines).toContain('do not mention the insideman or note IDs')
+    expect(asyncLines).toContain('end your turn without writing to the user')
+
+    const stopLines = composeWakeLines({ keepGoing: false, atStop: true, noteIds: ['c1'] }).join('\n')
+    expect(stopLines).toContain('complete, self-contained replacement reply')
+    expect(stopLines).toContain('Updated: ...')
+    expect(stopLines).toContain('giving your last reply again, unchanged')
+    expect(stopLines).not.toContain('or the wake prompt')
+
+    const keepGoingAsync = composeWakeLines({ keepGoing: true, atStop: false, noteIds: ['c1'] }).join('\n')
+    expect(keepGoingAsync).toContain('act on it and carry on with your work')
+    expect(keepGoingAsync).toContain('Do not acknowledge or answer this message or the wake prompt.')
+    expect(keepGoingAsync).not.toContain('self-contained replacement reply')
+
+    const keepGoingStop = composeWakeLines({ keepGoing: true, atStop: true, noteIds: ['c1'] }).join('\n')
+    expect(keepGoingStop).toContain('Do not acknowledge or answer this message.')
+    expect(keepGoingStop).not.toContain('or the wake prompt')
+  })
+
+  test('formatNote appends late-final hint only for late waking notes', () => {
+    const late = formatNote(note({ kind: 'silent_override' }), 5, false, true)
+    expect(late).toContain(LATE_FINAL_HINT)
+    const normal = formatNote(note({ kind: 'silent_override' }), 5, false, false)
+    expect(normal).not.toContain(LATE_FINAL_HINT)
+    const replyQual = formatNote(note({ kind: 'reply_quality' }), 5, false, true)
+    expect(replyQual).not.toContain(LATE_FINAL_HINT)
+  })
+
+  test('supersededGroupOf resolves exact ids and block-suffixed ids without false matches', () => {
+    const map = { '11111111-2222-3333-4444-555555555555': '11111111-2222-3333-4444-555555555555', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee': '11111111-2222-3333-4444-555555555555' }
+    expect(supersededGroupOf(map, '11111111-2222-3333-4444-555555555555')).toBe('11111111-2222-3333-4444-555555555555')
+    expect(supersededGroupOf(map, '11111111-2222-3333-4444-555555555555:0')).toBe('11111111-2222-3333-4444-555555555555')
+    expect(supersededGroupOf(map, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee#1')).toBe('11111111-2222-3333-4444-555555555555')
+    expect(supersededGroupOf(map, '99999999-2222-3333-4444-555555555555')).toBeUndefined()
+    expect(supersededGroupOf(undefined, '11111111-2222-3333-4444-555555555555')).toBeUndefined()
+  })
+})
+
+describe('prompt file replacement anchor integrity', () => {
+  const promptsDir = resolve(import.meta.dir ?? new URL('.', import.meta.url).pathname, '../plugin/prompts')
+  const systemMd = readFileSync(resolve(promptsDir, 'insideman-system.md'), 'utf8')
+  const residentMd = readFileSync(resolve(promptsDir, 'io-resident.md'), 'utf8')
+  const protocolMd = readFileSync(resolve(promptsDir, 'main-protocol.md'), 'utf8')
+
+  test('codexRulesOf transforms all expected anchors in plugin/prompts/insideman-system.md', () => {
+    expect(systemMd).toContain('First write down every problem you suspect: in a file in your working directory, with Bash (the Write and Edit tools cannot write there), or, without Bash, in your own reply text (weaker: a compaction of your context may drop it).')
+    expect(systemMd).toContain('You may write only inside your own working directory (your cwd), with Bash, for your own notes and research.')
+    expect(systemMd).toContain('Without git or without Bash, read the changed files.')
+
+    const codex = codexRulesOf(systemMd)
+    expect(codex).not.toBe(systemMd)
+    expect(codex).toContain('First write down every problem you suspect, in a file in your working directory.')
+    expect(codex).not.toContain('(the Write and Edit tools cannot write there)')
+    expect(codex).toContain('You may write only inside your own working directory (your cwd), for your own notes and research.')
+    expect(codex).not.toContain('(your cwd), with Bash, for your own notes')
+    expect(codex).toContain('Without git, read the changed files.')
+    expect(codex).not.toContain('Without git or without Bash, read the changed files.')
+  })
+
+  test('protocolWithCodex transforms line 3 in plugin/prompts/main-protocol.md for single and dual backends', () => {
+    const codexOnly = protocolWithCodex(protocolMd, false)
+    expect(codexOnly).not.toBe(protocolMd)
+    expect(codexOnly).toContain('The user has an insideman: a Codex session that watches this session for the user and checks your work.')
+
+    const both = protocolWithCodex(protocolMd, true)
+    expect(both).not.toBe(protocolMd)
+    expect(both).toContain('two other agent sessions (one Claude, one Codex)')
+  })
+
+  test('renderResidentIo transforms cadence, batch, profile, and no-sandbox anchors in plugin/prompts/io-resident.md', () => {
+    const customBatch = renderResidentIo(residentMd, { batchSecs: 45, reviewMode: 'stream', reviewInterval: 1, hasProfile: false, judgingHasCodeChanges: true })
+    expect(customBatch).toContain('about every 45 seconds')
+    expect(customBatch).not.toContain('about every 30 seconds')
+
+    const turnMode = renderResidentIo(residentMd, { batchSecs: 30, reviewMode: 'turn', reviewInterval: 3, hasProfile: false, judgingHasCodeChanges: true })
+    expect(turnMode).toContain('They come after every 3 steps of the main agent')
+
+    const endMode = renderResidentIo(residentMd, { batchSecs: 30, reviewMode: 'agent-end', reviewInterval: 2, hasProfile: false, judgingHasCodeChanges: true })
+    expect(endMode).toContain('They come each time the main agent has ended 2 more turns')
+
+    const profiled = renderResidentIo(residentMd, { batchSecs: 30, reviewMode: 'stream', reviewInterval: 1, hasProfile: true, judgingHasCodeChanges: false })
+    expect(profiled).toContain('`send_note`: one note per call, a verified problem or a note of a kind your rules give for suggestions and answers.')
+    expect(profiled).not.toContain(' (see "Code changes")')
+    expect(profiled).not.toContain("run the tests yourself where that does not compete with the main agent's own runs, ")
+
+    // No-sandbox fallback string in register.ts must still match io-resident.md verbatim
+    expect(residentMd).toContain('and keep notes in your working directory. Copy files into your working directory first when a check has to write.')
+    expect(residentMd).toContain('revision of F<k>')
   })
 })

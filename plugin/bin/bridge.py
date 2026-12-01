@@ -338,9 +338,11 @@ class CodexInsideman:
         import codex_insideman  # beside this file
         self.cc = codex_insideman
         self.parallel_review = self.cc.parallel_review(sess_dir)
-        self.awaiting_handoff = bool(self.cc.thread_record(sess_dir).get("handoffPending"))
+        initial_record = self.cc.thread_record(sess_dir)
+        self.awaiting_handoff = bool(initial_record.get("handoffPending"))
         self.handoff_token = None
         self.handoff_prior = None
+        self.handoff_reason = initial_record.get("handoffReason") if self.awaiting_handoff else None
         self.handoff_at = 0.0
         self.handoff_requests = 0
         self.sess_dir, self.state, self.main_cwd = sess_dir, state, main_cwd
@@ -376,7 +378,9 @@ class CodexInsideman:
 
     def switch_pending(self):
         target = self.cc.target_parallel_review(self.sess_dir)
-        return target != self.parallel_review or target != self.cc.parallel_review(self.sess_dir)
+        return (target != self.parallel_review
+                or target != self.cc.parallel_review(self.sess_dir)
+                or self.cc.rules_switch_pending(self.sess_dir))
 
     def write_thread_record(self, record):
         tmp = self.thread_file() + ".tmp"
@@ -391,6 +395,8 @@ class CodexInsideman:
             self.handoff_at = time.time()
             self.handoff_requests += 1
             extra = {"handoff": self.handoff_prior, "handoffToken": self.handoff_token}
+            if self.handoff_reason:
+                extra["handoffReason"] = self.handoff_reason
         emit("ready", session_id=self.thread_id, new=new, fallback=fallback, parallel_review=self.parallel_review, **extra)
 
     def accepts_handoff(self, msg):
@@ -480,13 +486,19 @@ class CodexInsideman:
             return self.give_up(proc, f"thread settings failed: {e}")
         record = self.cc.thread_record(self.sess_dir)
         tid = record.get("threadId")
+        target_hash = self.cc.target_rules_hash(self.sess_dir)
         handoff = record.get("previousThreadId") if record.get("handoffPending") else None
+        handoff_reason = record.get("handoffReason") if record.get("handoffPending") else None
         if record.get("handoffPending") and (not isinstance(handoff, str) or not handoff):
             return self.give_up(proc, "thread/resume has a pending handoff without a previous thread id")
-        if tid and (record.get("parallelReview") is True) != self.parallel_review:
-            # Codex's tool set is fixed for a thread, even on thread/fork. Keep the old conversation on disk and
-            # create a new designated reviewer. The mod reconstructs its context before any queued activity.
+        parallel_changed = bool(tid and (record.get("parallelReview") is True) != self.parallel_review)
+        rules_changed = bool(tid and target_hash and record.get("rulesHash") != target_hash)
+        if parallel_changed or rules_changed:
+            # Codex's tool set and developerInstructions are fixed for a thread, even on thread/resume or thread/fork.
+            # Keep the old conversation on disk and create a new designated reviewer. The mod reconstructs its context
+            # before any queued activity.
             handoff, tid = handoff or tid, None
+            handoff_reason = "parallel" if parallel_changed else "rules"
         fallback = False
         if tid:
             r = self.call("thread/resume", {"threadId": tid, **params}, 120)
@@ -510,8 +522,9 @@ class CodexInsideman:
                 return self.give_up(proc, f"thread/start failed: {json.dumps(r.get('error'))[:300]}")
             if proc is not self.proc:
                 return
-            if self.cc.target_parallel_review(self.sess_dir) != self.parallel_review:
-                # A newer choice arrived before this new thread became designated. Leave the old record intact.
+            if (self.cc.target_parallel_review(self.sess_dir) != self.parallel_review
+                    or self.cc.target_rules_hash(self.sess_dir) != target_hash):
+                # A newer choice or rules update arrived before this new thread became designated. Leave the old record intact.
                 proc.planned = True
                 try:
                     proc.terminate()
@@ -519,8 +532,12 @@ class CodexInsideman:
                     pass
                 return
             record = {"threadId": tid, "at": time.time(), "parallelReview": self.parallel_review}
+            if target_hash:
+                record["rulesHash"] = target_hash
             if handoff:
                 record.update(previousThreadId=handoff, handoffPending=True)
+                if handoff_reason:
+                    record["handoffReason"] = handoff_reason
             try:
                 self.write_thread_record(record)
             except OSError as e:
@@ -530,6 +547,7 @@ class CodexInsideman:
         self.thread_id = tid
         self.awaiting_handoff = bool(handoff)
         self.handoff_prior = handoff
+        self.handoff_reason = handoff_reason if handoff else None
         self.handoff_requests = 0
         self.ready = True
         self.announce_ready(new, fallback)
@@ -678,6 +696,7 @@ class CodexInsideman:
                 if record.get("threadId") != self.thread_id:
                     raise ValueError("the designated thread record changed during handoff")
                 record.pop("handoffPending", None)
+                record.pop("handoffReason", None)
                 self.write_thread_record(record)
             except (OSError, ValueError) as e:
                 # Do not deliver ordinary activity without durable completion. A fresh snapshot on retry also
@@ -688,6 +707,7 @@ class CodexInsideman:
                 emit("log", text=f"codex: handoff finished but its record could not be updated: {e}; retrying")
             else:
                 self.awaiting_handoff = False
+                self.handoff_reason = None
                 self.start_failures = 0
         try:
             os.remove(path)
@@ -904,13 +924,18 @@ def take_inbox(inbox, owner):
     return out
 
 
+def _has_final_header(text, final_id):
+    prefix = f"## FINAL · final_id {final_id}"
+    return any(line == prefix or line.startswith(prefix + " ") for line in str(text).splitlines())
+
+
 def handoff_text(msg, waiting):
     """Replay a still-open FINAL only when it is not already in the ordinary activity queue."""
     text = str(msg.get("text", ""))
     final_id = msg.get("finalId")
     if final_id and msg.get("finalText") and not any(
             queued.get("type") == "activity" and (queued.get("finalId") == final_id or
-                f"## FINAL · final_id {final_id}" in str(queued.get("text", "")).splitlines())
+                _has_final_header(queued.get("text", ""), final_id))
             for _, queued in waiting):
         text += "\n\n" + msg["finalText"]
     return text
@@ -1095,7 +1120,10 @@ def main():
                 else:
                     if time.time() - cop.handoff_at >= HANDOFF_ACK_RETRY_S:
                         if cop.handoff_requests >= MAX_START_FAILURES:
-                            emit("log", text="codex: did not receive the handoff context; retry /insideman parallel")
+                            if getattr(cop, "handoff_reason", None) == "rules":
+                                emit("log", text="codex: did not receive the rules-update handoff context; restart or resume to retry")
+                            else:
+                                emit("log", text="codex: did not receive the handoff context; retry /insideman parallel")
                             cop.start_failures = MAX_START_FAILURES
                         else:
                             cop.announce_ready()  # a failed or lost acknowledgement can be regenerated by the mod

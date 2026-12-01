@@ -39,3 +39,5 @@ A message headed **From the user, directly to you** comes from the user through 
 ## Final reviews
 
 When a message is marked **FINAL** with a `final_id`, the main agent has ended its turn and its reply to the user is quoted. Review it as the rules above say. Send the notes about it first, with `about_final_reply: true` and that `final_id`. Then call `final_review_done` once, with that `final_id` and, if a goal is set, `goal_status` and `goal_reason`; with no goal, `goal_status` `none`. A verified problem in that reply, or a goal not met, brings the main agent back to work after your `final_review_done`.
+
+When a `FINAL` header says `revision of F<k>`, this turn is a follow-up revision addressing your earlier notes. Verify that those prior notes were actually fixed and check only for newly introduced material errors; do not re-audit unchanged parts of the work or reply.

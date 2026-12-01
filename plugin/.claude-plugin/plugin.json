@@ -9,6 +9,7 @@
   "homepage": "https://github.com/CFC87/insideman",
   "repository": "https://github.com/CFC87/insideman",
   "license": "MIT",
+  "types": "./types/index.d.ts",
   "keywords": [
     "claude-code",
     "codex",
