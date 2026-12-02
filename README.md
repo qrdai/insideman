@@ -146,7 +146,7 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 | `INSIDEMAN_BACKGROUND_RECHECK_SECONDS` | `1800` | With `KEEP_GOING`, re-reviews a stop waiting on background work after N seconds |
 | `INSIDEMAN_PROFILE` | unset | Path to a custom rules profile (`rules.md`, `protocol.md`, `profile.json`) |
 | `INSIDEMAN_CLAUDE_BIN` | `CLAUDE_CODE_EXECPATH` | Override the `claude` binary used for the insideman |
-| `INSIDEMAN_WEB_SEARCH` | unset | Set to `1` to let the insideman search the web (Claude's WebSearch, Codex's web search) |
+| `INSIDEMAN_WEB_SEARCH` | unset | Set to `1` to let the insideman search the web (Claude's `WebSearch`, Codex's web search, and Antigravity's `search_web`) |
 | `INSIDEMAN_CONTAINER` | unset | Docker container name so `/insideman attach` prints a `docker exec` command |
 | `INSIDEMAN_ROUND_TIMEOUT` | `900` | Per-round timeout (seconds) for `replay/` |
 | `INSIDEMAN_DEBUG` | unset | Set to `1` to log every hook row to `state/debug-rows.jsonl` |

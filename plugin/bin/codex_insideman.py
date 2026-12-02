@@ -29,11 +29,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FEATURES_OFF = ["apps", "hooks", "plugins", "browser_use", "computer_use", "image_generation", "remote_plugin",
                 "tool_suggest", "multi_agent_v2"]  # agents.enabled controls the native subagent tools in 0.172
 PARALLEL_REVIEW_GUIDANCE = (
-    "Parallel review is enabled for this Codex insideman. When independent checks would benefit from delegation, "
-    "you may send each to a Codex subagent. Brief subagents to gather evidence only, without editing the main "
-    "project, sending notes, answering the user, saving instructions, or judging the final reply themselves. "
-    "Have them report their evidence and conclusions to you. Give them narrow, fresh-context briefs; do not share "
-    "standing-instruction permits with them. "
+    "Parallel review is enabled for this Codex insideman. When independent checks or multi-subagent syntheses "
+    "(for example, auditing code or data checks in parallel with research subagent transcripts and saved primary "
+    "sources) would benefit from delegation, you may send each to a Codex subagent. Brief subagents to gather "
+    "evidence only, without editing the main project, sending notes, answering the user, saving instructions, or "
+    "judging the final reply themselves. Have them report their evidence and conclusions to you. Give them narrow, "
+    "fresh-context briefs; do not share standing-instruction permits with them. "
     "You are the sole reviewer responsible for all notes, their evidence, rebuttals, replies to the user, and "
     "final-review decisions. Collect and assess the results of any relevant checks before reporting findings or "
     "completing the final review. "

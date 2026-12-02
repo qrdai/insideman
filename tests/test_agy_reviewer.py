@@ -264,6 +264,7 @@ class AgyWorkspaceConfigTest(unittest.TestCase):
             self.assertNotIn('  - edit_file', text_off)
             self.assertNotIn('  - write_file', text_off)
             self.assertNotIn(ac.AGY_PARALLEL_REVIEW_GUIDANCE, text_off)
+            self.assertNotIn(ac.AGY_PARALLEL_WEB_SEARCH_GUIDANCE, text_off)
             self.assertFalse(worker_md.exists())
 
             mcp_off = json.loads(mcp_path.read_text())
@@ -273,6 +274,28 @@ class AgyWorkspaceConfigTest(unittest.TestCase):
             self.assertEqual(set(notes_off['tools'].keys()), set(ac.NOTE_TOOL_NAMES))
             for tool_name in ac.NOTE_TOOL_NAMES:
                 self.assertEqual(notes_off['tools'][tool_name], {'eager': True})
+
+            # parallel=False with search=True adds search_web tool without parallel guidance
+            with patch.dict(os.environ, {'HOME': tmp, 'INSIDEMAN_WEB_SEARCH': '1'}, clear=True):
+                ac.write_workspace_config(str(session), '/work/app', '', parallel=False)
+            text_search_only = reviewer_md.read_text()
+            self.assertIn('  - search_web', text_search_only)
+            self.assertNotIn('  - invoke_subagent', text_search_only)
+            self.assertNotIn(ac.AGY_PARALLEL_REVIEW_GUIDANCE, text_search_only)
+            self.assertNotIn(ac.AGY_PARALLEL_WEB_SEARCH_GUIDANCE, text_search_only)
+
+            # parallel=True with search=False includes parallel guidance (multi-subagent syntheses + worker cleanup)
+            # but omits web-search parallel guidance and search_web tool
+            with patch.dict(os.environ, {'HOME': tmp, 'INSIDEMAN_WEB_SEARCH': '0'}, clear=True):
+                ac.write_workspace_config(str(session), '/work/app', '', parallel=True)
+            text_parallel_no_search = reviewer_md.read_text()
+            self.assertNotIn('  - search_web', text_parallel_no_search)
+            self.assertIn(ac.AGY_PARALLEL_REVIEW_GUIDANCE, text_parallel_no_search)
+            self.assertIn('multi-subagent syntheses', text_parallel_no_search)
+            self.assertIn('saved primary sources', text_parallel_no_search)
+            self.assertIn('manage_subagents', text_parallel_no_search)
+            self.assertNotIn(ac.AGY_PARALLEL_WEB_SEARCH_GUIDANCE, text_parallel_no_search)
+            self.assertNotIn('search_web', text_parallel_no_search)
 
             # Seed a legacy static reviewer-worker/agent.md to verify write_workspace_config cleans it up
             worker_md.parent.mkdir(parents=True, exist_ok=True)
@@ -285,10 +308,16 @@ class AgyWorkspaceConfigTest(unittest.TestCase):
             for expected in ('  - search_web', '  - invoke_subagent', '  - define_subagent', '  - manage_subagents', '  - send_message'):
                 self.assertIn(expected, text_on)
             self.assertIn(ac.AGY_PARALLEL_REVIEW_GUIDANCE, text_on)
+            self.assertIn(ac.AGY_PARALLEL_WEB_SEARCH_GUIDANCE, text_on)
             self.assertIn('define_subagent', text_on)
             self.assertIn('reviewer_worker', text_on)
             self.assertFalse(worker_md.exists())
             self.assertFalse(worker_md.parent.exists())
+
+            # Idempotency: re-rendering an already-decorated body does not duplicate guidance blocks
+            rerendered = ac.render_reviewer_agent(text_on.split('---\n\n', 1)[1], parallel=True, search=True)
+            self.assertEqual(rerendered.count(ac.AGY_PARALLEL_REVIEW_GUIDANCE), 1)
+            self.assertEqual(rerendered.count(ac.AGY_PARALLEL_WEB_SEARCH_GUIDANCE), 1)
 
             mcp_on = json.loads(mcp_path.read_text())
             self.assertEqual(mcp_on['mcpServers']['notes']['args'][-2:], ['agy', 'parent-only'])

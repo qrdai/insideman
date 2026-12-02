@@ -106,6 +106,9 @@ class ParallelConfigTest(unittest.TestCase):
                 self.assertTrue(cop.send(str(path), 'Current review evidence'))
                 text = call.call_args.args[1]['input'][0]['text']
                 self.assertIn(cc.PARALLEL_REVIEW_GUIDANCE, text)
+                self.assertIn('multi-subagent syntheses', text)
+                self.assertIn('saved primary sources', text)
+                self.assertIn('delegation is optional', text)
                 self.assertTrue(text.startswith('Current review evidence'))
                 self.assertTrue((sent / 'activity.json').exists())
 

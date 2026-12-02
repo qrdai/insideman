@@ -296,5 +296,33 @@ class RulesHashRolloverTest(unittest.TestCase):
         self.assertEqual(bridge.handoff_text(msg, [('queued', other_queued)]), 'context\n\nFINAL F2')
 
 
+class SystemPromptVerificationGuidanceTest(unittest.TestCase):
+    def test_subagent_and_external_source_verification_guidance_placement(self):
+        text = (PROMPTS / 'insideman-system.md').read_text(encoding='utf-8')
+        before_idx = text.index('## Before you write a note')
+        code_idx = text.index('## Code changes')
+        severity_idx = text.index('## Severity')
+        final_idx = text.index('## The final reply')
+        goal_idx = text.index("## The user's goal")
+
+        before_section = text[before_idx:code_idx]
+        code_section = text[code_idx:severity_idx]
+        final_section = text[final_idx:goal_idx]
+
+        # Promoted out of ## Code changes into ## Before you write a note so it covers plans, surveys, and code alike
+        self.assertIn('subagents/agent-*.jsonl', before_section)
+        self.assertIn('primary files it saved on disk', before_section)
+        self.assertIn('When web search is available, spot-check high-stakes external claims', before_section)
+
+        self.assertNotIn('subagents/agent-*.jsonl', code_section)
+        self.assertIn('actual diff, surrounding code, and any relevant subagent transcripts', code_section)
+
+        # Final-reply checklist covers material factual claims from delegated subagents or external references
+        self.assertIn(
+            'material factual claims drawn from delegated subagents or external references that justify a recommendation or user decision',
+            final_section,
+        )
+
+
 if __name__ == '__main__':
     unittest.main()

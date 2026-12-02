@@ -63,17 +63,25 @@ CREDENTIAL_FILES = (
 )
 
 AGY_PARALLEL_REVIEW_GUIDANCE = (
-    "Parallel review is enabled for this Antigravity insideman. When larger multi-file checks or independent "
-    "investigations would benefit from delegation, define a reusable read-only worker subagent once with "
-    "`define_subagent` (`Name=\"reviewer_worker\"`, `EnableMCPTools=false`, `EnableWriteTools=true`, "
-    "`EnableSubagentTools=false`, `Description=\"Read-only evidence-gathering reviewer worker\"`, and a `SystemPrompt` "
-    "telling it to inspect files, diffs, git history, logs, and transcripts via `read_file` and sandboxed "
-    "`run_command`, never edit the main project, never attempt to send notes or answer the user, and return concrete "
-    "verified evidence via `send_message`), then invoke `reviewer_worker` via `invoke_subagent`. "
-    "Give workers narrow, fresh-context briefs; do not share standing-instruction permits with them. "
-    "You are the sole reviewer responsible for all notes, their evidence, rebuttals, replies to the user, and "
-    "final-review decisions. Collect and assess the results of any relevant checks before reporting findings or "
-    "completing the final review. Keep simple checks yourself; delegation is optional."
+    "Parallel review is enabled for this Antigravity insideman. When larger multi-file checks, independent "
+    "investigations, or multi-subagent syntheses (for example, auditing code or data checks in parallel with "
+    "research subagent transcripts and saved primary sources) would benefit from delegation, define a reusable "
+    "read-only worker subagent once with `define_subagent` (`Name=\"reviewer_worker\"`, `EnableMCPTools=false`, "
+    "`EnableWriteTools=true`, `EnableSubagentTools=false`, `Description=\"Read-only evidence-gathering reviewer "
+    "worker\"`, and a `SystemPrompt` telling it to inspect files, diffs, git history, logs, and transcripts via "
+    "`read_file` and sandboxed `run_command`, never edit the main project, never attempt to send notes or answer "
+    "the user, and return concrete verified evidence via `send_message`), then invoke `reviewer_worker` via "
+    "`invoke_subagent`. Give workers narrow, fresh-context briefs; do not share standing-instruction permits with "
+    "them. Once you collect their evidence, terminate finished workers with `manage_subagents` (`Action=\"kill\"` "
+    "or `\"kill_all\"`) so the turn completes cleanly. You are the sole reviewer responsible for all notes, their "
+    "evidence, rebuttals, replies to the user, and final-review decisions. Collect and assess the results of any "
+    "relevant checks before reporting findings or completing the final review. Keep simple checks yourself; "
+    "delegation is optional."
+)
+
+AGY_PARALLEL_WEB_SEARCH_GUIDANCE = (
+    "Web search is enabled for this session: both you and `reviewer_worker` subagents may use `search_web` "
+    "to spot-check high-stakes external claims when no primary source is on disk."
 )
 
 # Whitelisted environment: keep real HOME and agy/Vertex/Gemini auth plus standard locale/proxy variables,
@@ -434,8 +442,14 @@ def render_reviewer_agent(system_body, parallel=False, search=False):
     """Render `<work-agy>/.agents/agents/insideman-reviewer/agent.md`."""
     tools_yaml = "\n".join(f"  - {t}" for t in reviewer_tools(parallel=parallel, search=search))
     body = system_body.rstrip()
-    if parallel and AGY_PARALLEL_REVIEW_GUIDANCE not in body:
-        body = f"{body}\n\n## Parallel review\n\n{AGY_PARALLEL_REVIEW_GUIDANCE}"
+    if parallel:
+        guidance = AGY_PARALLEL_REVIEW_GUIDANCE
+        if search:
+            guidance = f"{guidance}\n\n{AGY_PARALLEL_WEB_SEARCH_GUIDANCE}"
+        if AGY_PARALLEL_REVIEW_GUIDANCE not in body:
+            body = f"{body}\n\n## Parallel review\n\n{guidance}"
+        elif search and AGY_PARALLEL_WEB_SEARCH_GUIDANCE not in body:
+            body = f"{body}\n\n{AGY_PARALLEL_WEB_SEARCH_GUIDANCE}"
     return (
         "---\n"
         "name: insideman-reviewer\n"
