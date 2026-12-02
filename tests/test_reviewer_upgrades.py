@@ -323,6 +323,41 @@ class SystemPromptVerificationGuidanceTest(unittest.TestCase):
             final_section,
         )
 
+    def test_ungrounded_caution_and_misinterpreted_intent_refinements(self):
+        text = (PROMPTS / 'insideman-system.md').read_text(encoding='utf-8')
+        kinds_section = text[text.index('## When to write a note'):text.index('## Materiality bar')]
+        final_section = text[text.index('## The final reply'):text.index("## The user's goal")]
+
+        caution_line = next(line for line in kinds_section.splitlines() if line.startswith('- `ungrounded_caution`:'))
+        self.assertIn('carrying over an obsolete or artificial constraint from a different context', caution_line)
+        self.assertIn('unverified "we should not try" refusals not backed by a real hazard', caution_line)
+        self.assertIn('Do not flag justified workspace safety checks backed by real evidence, or valid engineering trade-offs.', caution_line)
+
+        intent_line = next(line for line in kinds_section.splitlines() if line.startswith('- `misinterpreted_intent`:'))
+        self.assertIn('catching and printing an error so a command exits 0 instead of fixing the root bug', intent_line)
+        self.assertIn("reading a user's casual phrasing or scope narrowing so literally that it drops an essential piece of what the user wants or warns of a non-existent conflict", intent_line)
+        self.assertIn('Distinguish **grounded intent inference**', intent_line)
+        self.assertIn('Tie-breaker with `dropped_instruction`:', intent_line)
+
+        self.assertNotIn('- whether the reply reflects `ungrounded_caution` or `misinterpreted_intent`.', final_section)
+        self.assertIn(
+            'whether the main agent imposed an unnecessary defensive constraint, carried over an obsolete limit, refused without a verified hazard (`ungrounded_caution`), '
+            "or read the user's words so literally that it dropped an essential piece or invented a conflict (`misinterpreted_intent`) — "
+            "checking against the user's ledger and actual environment limits, not only whether the reply matches the main agent's own script.",
+            final_section,
+        )
+
+    def test_backend_replacement_anchors_remain_intact(self):
+        text = (PROMPTS / 'insideman-system.md').read_text(encoding='utf-8')
+        anchors = (
+            'First write down every problem you suspect: in a file in your working directory, with Bash (the Write and Edit tools cannot write there), or, without Bash, in your own reply text (weaker: a compaction of your context may drop it).',
+            'You may write only inside your own working directory (your cwd), with Bash, for your own notes and research.',
+            'Without git or without Bash, read the changed files.',
+        )
+        for anchor in anchors:
+            with self.subTest(anchor=anchor[:40]):
+                self.assertIn(anchor, text)
+
 
 if __name__ == '__main__':
     unittest.main()
