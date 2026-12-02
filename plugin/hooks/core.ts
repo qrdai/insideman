@@ -479,7 +479,7 @@ export function composeInstructionsUpdate(charter: CharterEntry[], goal: Goal | 
 export function composeReviewerHandoff(p: {
   previousThreadId: string; transcriptPath: string; stateDir: string; ledger: LedgerEntry[]; maxChars: number
   notes: Note[]; charter: CharterEntry[]; goal: Goal | null
-  reason?: 'parallel' | 'rules'
+  reason?: 'parallel' | 'rules' | 'runaway'
   label?: string
   otherLabels?: readonly string[]
 }): string {
@@ -490,7 +490,12 @@ export function composeReviewerHandoff(p: {
     : otherLabels.length > 1
       ? `other insidemen's notes (${otherLabels.join(', ')}) are not yours to retract or resolve.`
       : "other insidemen's notes are not yours to retract or resolve."
-  const why = p.reason === 'rules' ? 'The reviewer rules were updated.' : 'The user changed your parallel-review mode.'
+  const why =
+    p.reason === 'rules'
+      ? 'The reviewer rules were updated.'
+      : p.reason === 'runaway'
+        ? 'The previous reviewer conversation was reset after a runaway or stalled turn.'
+        : 'The user changed your parallel-review mode.'
   const out = [
     `# ${label} reviewer handoff`, '',
     `${why} You are the new designated ${label} reviewer of the same main Claude session. The previous ${label} thread ${p.previousThreadId} is retained on disk, but this thread has a new context.`,

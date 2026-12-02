@@ -1036,5 +1036,739 @@ class AgyBridgeStubTest(unittest.TestCase):
             self.assertNotIn('--effort', argv_passed)
 
 
+class AgyRunawayGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.session = self.root / 'session'
+        self.state = Path(ac.state_dir(str(self.session)))
+        self.inbox = self.state / 'inbox'
+        self.sent = self.inbox / 'sent'
+        self.sent.mkdir(parents=True)
+        (self.state / 'system.md').write_text('# Agy rules\nCheck carefully.\n')
+        (self.state / 'rules.json').write_text(json.dumps({'rulesHash': 'aaaa1111bbbb2222'}))
+        self.lock_file = open(self.state / 'bridge.lock', 'a+')
+        self.addCleanup(self.lock_file.close)
+        self.counter_file = self.root / 'conv-counter.txt'
+        self.argv_log = self.root / 'argv-log.jsonl'
+        self.stub = self.root / 'mock-agy-runaway'
+        self._write_stub()
+
+    def _write_stub(self):
+        script = textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os, sys, time
+            argv = sys.argv[1:]
+            with open({str(self.argv_log)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps(argv) + "\\n")
+            if "--conversation" in argv:
+                conv = argv[argv.index("--conversation") + 1]
+            else:
+                cnt = 0
+                try:
+                    with open({str(self.counter_file)!r}, encoding="utf-8") as f:
+                        cnt = int(f.read().strip())
+                except (OSError, ValueError):
+                    cnt = 0
+                cnt += 1
+                with open({str(self.counter_file)!r}, "w", encoding="utf-8") as f:
+                    f.write(str(cnt))
+                conv = f"agy-conv-{{cnt}}"
+            def out(obj):
+                sys.stdout.write(json.dumps(obj) + "\\n")
+                sys.stdout.flush()
+            out({{"event": "init", "conversation_id": conv, "init": {{"cwd": os.getcwd()}}}})
+            step = 0
+            for raw in sys.stdin:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                content = ((msg.get("message") or {{}}).get("content") or "")
+                step += 1
+                out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "user_input"}}}})
+                if "RUNAWAY_SPLIT_USER_REQUEST" in content:
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "ok\\n<USER_"}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "REQUEST>\\nsimulated turn"}}}})
+                    time.sleep(30)
+                    continue
+                if "RUNAWAY_ACTIVITY_HEADER" in content:
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "ok\\n# Main session activity · steps 10-11 · it is idle\\n"}}}})
+                    time.sleep(30)
+                    continue
+                if "LONG_THINKING_AND_TOOLS_OK" in content:
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "thinking", "text_delta": "<USER_REQUEST> " + ("T" * 400)}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "thinking"}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "thinking_delta": "<USER_REQUEST> " + ("R" * 400)}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "usage": {{"input_tokens": 100, "output_tokens": 200, "thinking_tokens": 190}}}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file", "tool_info": {{"name": "read_file", "parameters": {{"Path": "/tmp/a.txt", "note": "<USER_REQUEST> " + ("P" * 400)}}}}}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "tool", "tool_name": "read_file", "tool_info": {{"name": "read_file", "parameters": {{"Path": "/tmp/a.txt"}}, "output": "# Main session activity · steps 1-2\\n<USER_REQUEST>\\n" + ("O" * 400)}}}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "A" * 60}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "text_delta": ""}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"name": "run_command", "parameters": {{"CommandLine": "echo ok"}}}}}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"name": "run_command", "output": "ok"}}}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "B" * 60}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "text_delta": ""}}}})
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": ("A" * 60) + ("B" * 60)}}}})
+                    continue
+                if "LONG_PLAIN_TEXT" in content:
+                    step += 1
+                    for _ in range(5):
+                        out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "X" * 20}}}})
+                    time.sleep(30)
+                    continue
+                if "LONG_PLAIN_FINISH" in content:
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Z" * 120}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "text_delta": ""}}}})
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "Z" * 120}}}})
+                    continue
+                if "SHORT_HALLUCINATION_AFTER_FINAL" in content:
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "tool", "tool_name": "mcp_notes_final_review_done", "tool_info": {{"name": "mcp_notes_final_review_done", "parameters": {{"final_id": "F1", "goal_status": "none"}}, "output": "Done."}}}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "text_delta": "Done.\\n<USER_REQUEST>\\nfake next prompt"}}}})
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "Done.\\n<USER_REQUEST>\\nfake next prompt"}}}})
+                    continue
+                if "ACTIVE_HALLUCINATION_AFTER_NOTE" in content:
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "tool", "tool_name": "mcp_notes_send_note", "tool_info": {{"name": "mcp_notes_send_note", "parameters": {{"kind": "missed_case", "severity": "concern", "claim": "Bug", "evidence": "file.py:1 fails", "about_final_reply": False}}, "output": "Sent."}}}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "<USER_REQUEST>\\nrambling forever"}}}})
+                    time.sleep(30)
+                    continue
+                if "SLOW_STREAMING_STALL" in content:
+                    step += 1
+                    for _ in range(100):
+                        out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "a"}}}})
+                        time.sleep(0.04)
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "text_delta": ""}}}})
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "a" * 100}}}})
+                    continue
+                if "SLOW_STREAMING_SHORT" in content:
+                    step += 1
+                    for _ in range(10):
+                        out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "a"}}}})
+                        time.sleep(0.04)
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "text_delta": ""}}}})
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "a" * 10}}}})
+                    continue
+                if "LONG_TOOL_ACTIVE" in content or "LONG_TOOL_RUNNING" in content:
+                    st = "RUNNING" if "LONG_TOOL_RUNNING" in content else "ACTIVE"
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": st, "step_type": "tool", "tool_name": "run_command", "tool_info": {{"name": "run_command", "parameters": {{"CommandLine": "pytest"}}}}}}}})
+                    time.sleep(0.45)
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"name": "run_command", "output": "passed"}}}}}})
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "ok"}}}})
+                    continue
+                if "CHILD_SUBAGENT_UPDATES" in content:
+                    for i in range(6):
+                        out({{"event": "step_update", "step_update": {{"conversation_id": "child-worker-1", "step_index": i + 1, "state": "DONE", "step_type": "tool", "tool_name": "read_file"}}}})
+                        time.sleep(0.08)
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "ok"}}}})
+                    continue
+                if "BACKGROUND_SUBAGENT_WAIT" in content:
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "ACTIVE", "step_type": "subagent", "tool_name": "invoke_subagent"}}}})
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "subagent", "tool_name": "invoke_subagent", "subagent_info": {{"subagents": [{{"type_name": "reviewer_worker", "conversation_id": "bg-sub-1"}}]}} }}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "agent_response", "text_delta": "Waiting for worker.\\n"}}}})
+                    time.sleep(0.45)
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "system_message"}}}})
+                    step += 1
+                    out({{"event": "step_update", "step_update": {{"conversation_id": conv, "step_index": step, "state": "DONE", "step_type": "tool", "tool_name": "manage_subagents", "tool_info": {{"name": "manage_subagents", "parameters": {{"Action": "kill", "ConversationIds": ["bg-sub-1"]}}, "output": "killed"}}}}}})
+                    out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "ok"}}}})
+                    continue
+                out({{"event": "result", "result": {{"conversation_id": conv, "status": "SUCCESS", "response": "ok"}}}})
+        """)
+        self.stub.write_text(script, encoding='utf-8')
+        self.stub.chmod(self.stub.stat().st_mode | stat.S_IXUSR)
+
+    def _base_env(self, **extra):
+        env = {
+            'HOME': str(self.root),
+            'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+            'INSIDEMAN_AGY_BIN': str(self.stub),
+            'INSIDEMAN_AGY_PARALLEL_REVIEW': '0',
+        }
+        env.update(extra)
+        return env
+
+    def _read_argvs(self):
+        return [json.loads(line) for line in self.argv_log.read_text().splitlines() if line.strip()]
+
+    def test_mid_turn_runaway_markers_abort_rotate_and_requeue_without_start_failure(self):
+        for trigger, marker_label in (
+            ('RUNAWAY_SPLIT_USER_REQUEST', '<USER_REQUEST>'),
+            ('RUNAWAY_ACTIVITY_HEADER', '# Main session activity'),
+        ):
+            with self.subTest(trigger=trigger):
+                events = []
+                # Fresh counter and thread record per subtest
+                if self.counter_file.exists():
+                    self.counter_file.unlink()
+                if self.argv_log.exists():
+                    self.argv_log.unlink()
+                thread_file = self.state / 'thread.json'
+                if thread_file.exists():
+                    thread_file.unlink()
+
+                with patch.dict(os.environ, self._base_env(), clear=True), patch.object(
+                    bridge, 'emit', side_effect=lambda ev, **kw: events.append((ev, kw))
+                ):
+                    cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+                    try:
+                        cop.start()
+                        self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+                        self.assertEqual(cop.thread_id, 'agy-conv-1')
+
+                        m1 = self.inbox / '001-act.json'
+                        m1.write_text(json.dumps({'type': 'activity', 'text': trigger}))
+                        self.assertTrue(cop.send(str(m1), trigger))
+
+                        # Mid-turn abort: exits promptly (far under the stub's 30s sleep), requeues m1, no start_failure
+                        self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy and m1.exists(), timeout=3.0), f'events={events}')
+                        self.assertEqual(cop.start_failures, 0)
+                        self.assertEqual(cop.retry_at, 0.0)
+                        self.assertTrue(cop.switch_pending())
+                        self.assertEqual(cop.runaway_rotations, 1)
+                        self.assertTrue(any(ev == 'exit' and kw.get('planned') is True for ev, kw in events), events)
+                        self.assertTrue(
+                            any(ev == 'log' and 'runaway output detected' in kw.get('text', '') and marker_label in kw.get('text', '') for ev, kw in events),
+                            events,
+                        )
+
+                        # Next start() rotates to a fresh conversation with handoffReason='runaway'
+                        cop.start()
+                        self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+                        self.assertEqual(cop.thread_id, 'agy-conv-2')
+                        self.assertFalse(cop.switch_pending())
+                        self.assertTrue(cop.awaiting_handoff)
+                        self.assertEqual(cop.handoff_reason, 'runaway')
+
+                        argvs = self._read_argvs()
+                        self.assertEqual(len(argvs), 2)
+                        self.assertNotIn('--conversation', argvs[1])
+
+                        record = json.loads(thread_file.read_text())
+                        self.assertEqual(record['threadId'], 'agy-conv-2')
+                        self.assertEqual(record['previousThreadId'], 'agy-conv-1')
+                        self.assertTrue(record['handoffPending'])
+                        self.assertEqual(record['handoffReason'], 'runaway')
+
+                        ready2 = [kw for ev, kw in events if ev == 'ready'][-1]
+                        self.assertEqual(ready2['handoff'], 'agy-conv-1')
+                        self.assertEqual(ready2['handoffReason'], 'runaway')
+                        token = ready2['handoffToken']
+
+                        err = io.StringIO()
+                        with patch('sys.stderr', err):
+                            self.assertEqual(ac.check_attach(str(self.session)), 1)
+                        self.assertIn('resetting its conversation after a runaway or stalled turn', err.getvalue())
+
+                        # Complete handoff turn -> clears handoffPending, allows check_attach -> 0
+                        hf = self.inbox / f'handoff-{token}.json'
+                        hf.write_text('{}')
+                        self.assertTrue(cop.send(str(hf), 'clean handoff context'))
+                        self.assertTrue(wait_until(lambda: not cop.busy and not cop.awaiting_handoff))
+                        self.assertEqual(ac.check_attach(str(self.session)), 0)
+                        # Clean handoff ack alone does NOT reset runaway_rotations (prevents poison-pill loop)
+                        self.assertEqual(cop.runaway_rotations, 1)
+
+                        # Clean ordinary turn resets runaway_rotations back to 0
+                        self.assertTrue(cop.send(str(m1), 'CLEAN_TURN'))
+                        self.assertTrue(wait_until(lambda: not cop.busy))
+                        self.assertEqual(cop.runaway_rotations, 0)
+                        self.assertFalse(m1.exists())
+                    finally:
+                        cop.close()
+
+    def test_max_text_chars_guard_excludes_thinking_and_tool_payloads_and_resets_across_tools(self):
+        events = []
+        with patch.dict(os.environ, self._base_env(INSIDEMAN_AGY_MAX_TEXT_CHARS='80'), clear=True), patch.object(
+            bridge, 'emit', side_effect=lambda ev, **kw: events.append((ev, kw))
+        ):
+            cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+            try:
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+
+                # Long thinking + long tool params/outputs (with markers!) + two 60-char text segments split by a tool -> OK
+                m1 = self.inbox / '001-safe.json'
+                m1.write_text('{}')
+                self.assertTrue(cop.send(str(m1), 'LONG_THINKING_AND_TOOLS_OK'))
+                self.assertTrue(wait_until(lambda: not cop.busy, timeout=3.0), f'events={events}')
+                self.assertTrue(cop.alive())
+                self.assertFalse(cop.switch_pending())
+                self.assertEqual(cop.runaway_rotations, 0)
+                self.assertFalse(m1.exists())
+
+                # Single non-tool plain assistant text segment exceeding 80 chars -> aborts and rotates
+                m2 = self.inbox / '002-long.json'
+                m2.write_text('{}')
+                self.assertTrue(cop.send(str(m2), 'LONG_PLAIN_TEXT'))
+                self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy and m2.exists(), timeout=3.0), f'events={events}')
+                self.assertTrue(cop.switch_pending())
+                self.assertEqual(cop.start_failures, 0)
+                self.assertTrue(
+                    any(ev == 'log' and 'plain assistant text exceeded 80 chars' in kw.get('text', '') for ev, kw in events),
+                    events,
+                )
+            finally:
+                cop.close()
+
+        # INSIDEMAN_AGY_MAX_TEXT_CHARS=0 and -1 disable the character cap while markers still trigger
+        for disable_val in ('0', '-1'):
+            with self.subTest(disable_val=disable_val):
+                events_dis = []
+                with patch.dict(os.environ, self._base_env(INSIDEMAN_AGY_MAX_TEXT_CHARS=disable_val), clear=True), patch.object(
+                    bridge, 'emit', side_effect=lambda ev, **kw: events_dis.append((ev, kw))
+                ):
+                    cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+                    try:
+                        cop.start()
+                        self.assertTrue(wait_until(lambda: cop.ready))
+                        m3 = self.inbox / '003-disabled.json'
+                        m3.write_text('{}')
+                        self.assertTrue(cop.send(str(m3), 'LONG_PLAIN_FINISH'))
+                        self.assertTrue(wait_until(lambda: not cop.busy, timeout=3.0), f'events={events_dis}')
+                        self.assertTrue(cop.alive())
+                        self.assertFalse(cop.switch_pending())
+                    finally:
+                        cop.close()
+
+    def test_completed_short_hallucination_after_final_review_done_rotates_without_replay(self):
+        events = []
+        with patch.dict(os.environ, self._base_env(), clear=True), patch.object(
+            bridge, 'emit', side_effect=lambda ev, **kw: events.append((ev, kw))
+        ):
+            cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+            try:
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+                self.assertEqual(cop.thread_id, 'agy-conv-1')
+
+                m1 = self.inbox / '001-final.json'
+                m1.write_text('{}')
+                self.assertTrue(cop.send(str(m1), 'SHORT_HALLUCINATION_AFTER_FINAL'))
+
+                # Turn emits final_review_done and turn_end, confirms m1 (NO replay!), and terminates/rotates
+                self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy, timeout=3.0), f'events={events}')
+                self.assertFalse(m1.exists(), 'completed FINAL must NOT be requeued')
+                self.assertFalse((self.sent / '001-final.json').exists())
+                self.assertEqual(cop.unprocessed, [])
+                self.assertEqual(cop.start_failures, 0)
+                self.assertTrue(cop.switch_pending())
+                self.assertTrue(any(ev == 'tool' and kw.get('name') == 'final_review_done' for ev, kw in events), events)
+                self.assertTrue(any(ev == 'turn_end' and not kw.get('is_error') for ev, kw in events), events)
+                self.assertTrue(any(ev == 'exit' and kw.get('planned') is True for ev, kw in events), events)
+
+                # Subsequent start() opens a fresh conversation with handoffReason='runaway'
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+                self.assertEqual(cop.thread_id, 'agy-conv-2')
+                self.assertTrue(cop.awaiting_handoff)
+                self.assertEqual(cop.handoff_reason, 'runaway')
+                token = [kw for ev, kw in events if ev == 'ready'][-1]['handoffToken']
+                hf = self.inbox / f'handoff-{token}.json'
+                hf.write_text('{}')
+                self.assertTrue(cop.send(str(hf), 'clean handoff'))
+                self.assertTrue(wait_until(lambda: not cop.busy and not cop.awaiting_handoff))
+
+                # Mid-turn ACTIVE hallucination AFTER send_note also confirms without replaying and rotates
+                m2 = self.inbox / '002-note.json'
+                m2.write_text('{}')
+                self.assertTrue(cop.send(str(m2), 'ACTIVE_HALLUCINATION_AFTER_NOTE'))
+                self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy, timeout=3.0), f'events={events}')
+                self.assertFalse(m2.exists(), 'already-acted turn must NOT be requeued')
+                self.assertTrue(cop.switch_pending())
+                self.assertTrue(any(ev == 'tool' and kw.get('name') == 'send_note' for ev, kw in events), events)
+            finally:
+                cop.close()
+
+    def test_non_tool_wall_clock_cap_fires_during_streaming_and_pauses_for_tools_and_subagents(self):
+        # 1. Active stdout text streaming resets silence timer, yet non-tool wall-clock cap fires and rotates
+        events = []
+        env_cap = self._base_env(
+            INSIDEMAN_AGY_NON_TOOL_TIMEOUT='0.25',
+            INSIDEMAN_AGY_TURN_TIMEOUT='900',
+            INSIDEMAN_AGY_MAX_TEXT_CHARS='0',
+        )
+        with patch.dict(os.environ, env_cap, clear=True), patch.object(
+            bridge, 'emit', side_effect=lambda ev, **kw: events.append((ev, kw))
+        ):
+            cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+            try:
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+                m1 = self.inbox / '001-stall.json'
+                m1.write_text('{}')
+                self.assertTrue(cop.send(str(m1), 'SLOW_STREAMING_STALL'))
+                self.assertTrue(wait_until(lambda: cop.check_timeouts(), timeout=3.0), f'events={events}')
+                self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy and m1.exists(), timeout=3.0), f'events={events}')
+                self.assertEqual(cop.start_failures, 0)
+                self.assertTrue(cop.switch_pending())
+                self.assertTrue(
+                    any(ev == 'log' and 'non-tool generation exceeded' in kw.get('text', '') for ev, kw in events),
+                    events,
+                )
+
+                # Rotate and complete handoff
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+                self.assertEqual(cop.handoff_reason, 'runaway')
+                token = [kw for ev, kw in events if ev == 'ready'][-1]['handoffToken']
+                hf = self.inbox / f'handoff-{token}.json'
+                hf.write_text('{}')
+                self.assertTrue(cop.send(str(hf), 'clean handoff'))
+                self.assertTrue(wait_until(lambda: not cop.busy and not cop.awaiting_handoff))
+
+                # 2. Active parent tools (ACTIVE and RUNNING), child subagent step_updates, and background subagent wait
+                # must NOT be falsely killed by the 0.25s non-tool cap even though each runs > 0.45s.
+                for idx, scenario in enumerate(('LONG_TOOL_ACTIVE', 'LONG_TOOL_RUNNING', 'CHILD_SUBAGENT_UPDATES', 'BACKGROUND_SUBAGENT_WAIT'), start=2):
+                    with self.subTest(scenario=scenario):
+                        msg_file = self.inbox / f'00{idx}-{scenario}.json'
+                        msg_file.write_text('{}')
+                        self.assertTrue(cop.send(str(msg_file), scenario))
+                        while cop.busy:
+                            self.assertFalse(cop.check_timeouts(), f'{scenario} should not trip non-tool cap; events={events}')
+                            time.sleep(0.03)
+                        self.assertTrue(cop.alive(), f'{scenario} unexpectedly terminated')
+                        self.assertFalse(cop.switch_pending())
+                        self.assertFalse(msg_file.exists())
+            finally:
+                cop.close()
+
+        # 3. INSIDEMAN_AGY_NON_TOOL_TIMEOUT=0 disables the non-tool cap
+        events_off = []
+        env_off = self._base_env(
+            INSIDEMAN_AGY_NON_TOOL_TIMEOUT='0',
+            INSIDEMAN_AGY_TURN_TIMEOUT='900',
+            INSIDEMAN_AGY_MAX_TEXT_CHARS='0',
+        )
+        with patch.dict(os.environ, env_off, clear=True), patch.object(
+            bridge, 'emit', side_effect=lambda ev, **kw: events_off.append((ev, kw))
+        ):
+            cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+            try:
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready))
+                m_off = self.inbox / '010-off.json'
+                m_off.write_text('{}')
+                self.assertTrue(cop.send(str(m_off), 'SLOW_STREAMING_SHORT'))
+                while cop.busy:
+                    self.assertFalse(cop.check_timeouts())
+                    time.sleep(0.03)
+                self.assertTrue(cop.alive())
+                self.assertFalse(cop.switch_pending())
+            finally:
+                cop.close()
+
+    def test_runaway_circuit_breaker_stops_infinite_rotation_and_resets_after_clean_turn(self):
+        # Part 1: Poison-pill activity message triggers runaway across 3 rotations (even with clean intermediate handoff acks);
+        # the 4th consecutive runaway trips the circuit breaker and halts automatic rotation.
+        events = []
+        with patch.dict(os.environ, self._base_env(), clear=True), patch.object(
+            bridge, 'emit', side_effect=lambda ev, **kw: events.append((ev, kw))
+        ):
+            cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+            try:
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready), f'events={events}')
+                poison = self.inbox / '001-poison.json'
+                poison.write_text('{}')
+
+                for expected_rot in range(1, bridge.AGY_MAX_RUNAWAY_ROTATIONS + 1):
+                    self.assertTrue(cop.send(str(poison), 'RUNAWAY_SPLIT_USER_REQUEST'))
+                    self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy and poison.exists(), timeout=3.0))
+                    self.assertEqual(cop.runaway_rotations, expected_rot)
+                    self.assertEqual(cop.start_failures, 0)
+                    self.assertTrue(cop.switch_pending())
+
+                    # Rotate to fresh conversation and complete handoff ack cleanly
+                    cop.start()
+                    self.assertTrue(wait_until(lambda: cop.ready))
+                    token = [kw for ev, kw in events if ev == 'ready'][-1]['handoffToken']
+                    hf = self.inbox / f'handoff-{token}.json'
+                    hf.write_text('{}')
+                    self.assertTrue(cop.send(str(hf), 'clean handoff'))
+                    self.assertTrue(wait_until(lambda: not cop.busy and not cop.awaiting_handoff))
+                    self.assertEqual(cop.runaway_rotations, expected_rot)
+
+                # 4th consecutive runaway trips the circuit breaker
+                self.assertTrue(cop.send(str(poison), 'RUNAWAY_SPLIT_USER_REQUEST'))
+                self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy and poison.exists(), timeout=3.0))
+                self.assertEqual(cop.runaway_rotations, bridge.AGY_MAX_RUNAWAY_ROTATIONS + 1)
+                self.assertFalse(cop.switch_pending())
+                self.assertEqual(cop.start_failures, bridge.MAX_START_FAILURES)
+                self.assertTrue(
+                    any(ev == 'log' and 'circuit breaker reached after 3 consecutive runaway rotations' in kw.get('text', '') for ev, kw in events),
+                    events,
+                )
+            finally:
+                cop.close()
+
+        # Part 2: Runaways during handoff turns themselves also respect AGY_MAX_RUNAWAY_ROTATIONS and discard stale handoff files
+        events_hf = []
+        if self.counter_file.exists():
+            self.counter_file.unlink()
+        (self.state / 'thread.json').write_text(json.dumps({
+            'threadId': 'agy-seed-1',
+            'parallelReview': False,
+            'rulesHash': 'aaaa1111bbbb2222',
+            'previousThreadId': 'agy-orig-0',
+            'handoffPending': True,
+            'handoffReason': 'runaway',
+        }))
+        with patch.dict(os.environ, self._base_env(), clear=True), patch.object(
+            bridge, 'emit', side_effect=lambda ev, **kw: events_hf.append((ev, kw))
+        ):
+            cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+            try:
+                cop.start()
+                self.assertTrue(wait_until(lambda: cop.ready), f'events={events_hf}')
+                for rot in range(1, bridge.AGY_MAX_RUNAWAY_ROTATIONS + 2):
+                    token = [kw for ev, kw in events_hf if ev == 'ready'][-1]['handoffToken']
+                    hf = self.inbox / f'handoff-{token}.json'
+                    hf.write_text('{}')
+                    self.assertTrue(cop.send(str(hf), 'RUNAWAY_SPLIT_USER_REQUEST'))
+                    self.assertTrue(wait_until(lambda: not cop.alive() and not cop.busy, timeout=3.0))
+                    # Stale handoff file is discarded rather than requeued with an obsolete token
+                    self.assertFalse(hf.exists())
+                    if rot <= bridge.AGY_MAX_RUNAWAY_ROTATIONS:
+                        self.assertTrue(cop.switch_pending())
+                        cop.start()
+                        self.assertTrue(wait_until(lambda: cop.ready))
+                        # Preserves original context reference agy-orig-0 across failed handoff attempts
+                        self.assertEqual([kw for ev, kw in events_hf if ev == 'ready'][-1]['handoff'], 'agy-orig-0')
+                    else:
+                        self.assertFalse(cop.switch_pending())
+                        self.assertEqual(cop.start_failures, bridge.MAX_START_FAILURES)
+            finally:
+                cop.close()
+
+    def test_handle_result_runaway_keeps_busy_until_exit_and_never_drops_unrelated_sent_messages(self):
+        class FakeProc:
+            def __init__(self):
+                self.terminated = False
+                self.planned = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+        events = []
+        with patch.dict(os.environ, self._base_env(), clear=True), patch.object(
+            bridge, 'emit', side_effect=lambda ev, **kw: events.append((ev, kw))
+        ):
+            cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+            fake_proc = FakeProc()
+            turn1_sent = self.sent / '001-acted.json'
+            other_sent = self.sent / '002-other.json'
+            new_inbox = self.inbox / '003-new.json'
+            turn1_sent.write_text('{}')
+            other_sent.write_text('{}')
+            new_inbox.write_text('{}')
+
+            cop.proc = fake_proc
+            cop.ready = True
+            cop.busy = True
+            cop.thread_id = 'agy-conv-1'
+            cop.active_turn = 'agy-turn-1'
+            cop.turn_acted = True
+            cop._turn_runaway_reason = "runaway output detected (marker '<USER_REQUEST>' in plain assistant text)"
+            cop.non_tool_since = time.time() - 5.0
+            cop.sent = [(str(turn1_sent), 'agy-turn-1'), (str(other_sent), 'agy-turn-other')]
+            cop.unprocessed = ['agy-turn-1', 'agy-turn-other']
+
+            aborted = cop._handle_result(fake_proc, {'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}})
+            self.assertTrue(aborted)
+            self.assertTrue(fake_proc.terminated)
+            self.assertTrue(fake_proc.planned)
+            # busy stays True until on_exit so no new inbox message can enter the dying process
+            self.assertTrue(cop.busy)
+            self.assertTrue(cop.ready)
+            self.assertEqual(cop.non_tool_since, 0.0)
+            self.assertFalse(cop.send(str(new_inbox), 'should wait'))
+            self.assertTrue(new_inbox.exists())
+            self.assertFalse(cop.check_timeouts())
+            # turn 1 was confirmed/removed, while unrelated sent file was NOT wiped
+            self.assertFalse(turn1_sent.exists())
+            self.assertTrue(other_sent.exists())
+
+            # on_exit reports was_ready=True, clears busy, and requeues the unrelated sent file
+            was_ready = cop.on_exit(fake_proc)
+            self.assertTrue(was_ready)
+            self.assertFalse(cop.busy)
+            self.assertTrue((self.inbox / '002-other.json').exists())
+
+    def test_check_timeouts_toctou_guard_skips_abort_when_tool_starts_or_turn_ends(self):
+        class FakeProc:
+            def __init__(self):
+                self.terminated = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        for race_kind in ('tool_started', 'turn_completed', 'subagent_refreshed'):
+            with self.subTest(race_kind=race_kind):
+                events = []
+                env = self._base_env(INSIDEMAN_AGY_NON_TOOL_TIMEOUT='1.0', INSIDEMAN_AGY_TURN_TIMEOUT='900')
+                with patch.dict(os.environ, env, clear=True), patch.object(
+                    bridge, 'emit', side_effect=lambda ev, **kw: events.append((ev, kw))
+                ):
+                    cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+                    fake_proc = FakeProc()
+                    cop.proc = fake_proc
+                    cop.ready = True
+                    cop.busy = True
+                    cop.thread_id = 'agy-conv-1'
+                    cop.last_output = time.time()
+                    cop.non_tool_since = time.time() - 10.0
+
+                    orig_abort = cop._abort_runaway
+
+                    def racing_abort(*args, **kwargs):
+                        if race_kind == 'tool_started':
+                            cop.active_tool_steps.add(7)
+                        elif race_kind == 'turn_completed':
+                            cop.busy = False
+                        elif race_kind == 'subagent_refreshed':
+                            cop.non_tool_since = time.time()
+                        return orig_abort(*args, **kwargs)
+
+                    with patch.object(cop, '_abort_runaway', side_effect=racing_abort):
+                        self.assertFalse(cop.check_timeouts())
+                    self.assertFalse(fake_proc.terminated)
+                    self.assertEqual(cop.runaway_rotations, 0)
+                    self.assertFalse(getattr(fake_proc, '_runaway_handled', False))
+                    self.assertEqual(events, [])
+
+    def test_unrecognized_non_active_tool_state_clears_active_tool_steps(self):
+        cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+        cop.thread_id = 'agy-conv-1'
+        for idx, terminal_state in ((3, 'DENIED'), (4, 'REJECTED')):
+            cop._handle_step_update({
+                'event': 'step_update',
+                'step_update': {'conversation_id': 'agy-conv-1', 'step_index': idx, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'run_command'},
+            })
+            self.assertIn(idx, cop.active_tool_steps)
+            cop._handle_step_update({
+                'event': 'step_update',
+                'step_update': {'conversation_id': 'agy-conv-1', 'step_index': idx, 'state': terminal_state, 'step_type': 'tool', 'tool_name': 'run_command'},
+            })
+            self.assertNotIn(idx, cop.active_tool_steps)
+        self.assertEqual(cop.active_tool_steps, set())
+
+    def test_thinking_clears_waiting_for_subagents_once_and_stringified_manage_subagents_params_parsed(self):
+        cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+        cop.thread_id = 'agy-conv-1'
+        cop.active_subagents = {'sub-a', 'sub-b'}
+        cop.waiting_for_subagents = True
+        cop.non_tool_since = 100.0
+
+        # First parent thinking step clears waiting_for_subagents and resets non_tool_since
+        cop._handle_step_update({
+            'event': 'step_update',
+            'step_update': {'conversation_id': 'agy-conv-1', 'step_index': 1, 'state': 'ACTIVE', 'step_type': 'thinking'},
+        })
+        self.assertFalse(cop.waiting_for_subagents)
+        self.assertGreater(cop.non_tool_since, 100.0)
+
+        # Subsequent thinking steps when not waiting must NOT reset non_tool_since
+        earlier = cop.non_tool_since - 50.0
+        cop.non_tool_since = earlier
+        cop._handle_step_update({
+            'event': 'step_update',
+            'step_update': {'conversation_id': 'agy-conv-1', 'step_index': 2, 'state': 'ACTIVE', 'step_type': 'thinking'},
+        })
+        self.assertEqual(cop.non_tool_since, earlier)
+
+        # Stringified JSON parameters on manage_subagents kill and kill_all are parsed cleanly
+        cop._handle_step_update({
+            'event': 'step_update',
+            'step_update': {
+                'conversation_id': 'agy-conv-1',
+                'step_index': 3,
+                'state': 'DONE',
+                'step_type': 'tool',
+                'tool_name': 'manage_subagents',
+                'tool_info': {
+                    'name': 'manage_subagents',
+                    'parameters': json.dumps({'Action': 'kill', 'ConversationIds': ['sub-a']}),
+                },
+            },
+        })
+        self.assertEqual(cop.active_subagents, {'sub-b'})
+
+        cop._handle_step_update({
+            'event': 'step_update',
+            'step_update': {
+                'conversation_id': 'agy-conv-1',
+                'step_index': 4,
+                'state': 'DONE',
+                'step_type': 'tool',
+                'tool_name': 'manage_subagents',
+                'tool_info': {
+                    'name': 'manage_subagents',
+                    'parameters': json.dumps({'Action': 'kill_all'}),
+                },
+            },
+        })
+        self.assertEqual(cop.active_subagents, set())
+
+    def test_circuit_breaker_failed_message_and_terminate_proc_reaps_after_kill(self):
+        cop = bridge.AgyInsideman(str(self.session), str(self.state), '/project', self.lock_file.fileno(), str(self.sent), str(self.inbox))
+        cop.start_failures = bridge.MAX_START_FAILURES
+        cop.runaway_rotations = 0
+        self.assertEqual(bridge.failed_message(cop), f'the insideman failed to start {bridge.MAX_START_FAILURES} times in a row')
+
+        cop.runaway_rotations = bridge.AGY_MAX_RUNAWAY_ROTATIONS + 1
+        self.assertEqual(
+            bridge.failed_message(cop),
+            'the Antigravity insideman hit consecutive runaway turns; restart or resume to retry',
+        )
+
+        # _terminate_proc calls wait() again after kill() to reap stubborn child processes
+        calls = []
+
+        class StubbornProc:
+            def terminate(self):
+                calls.append('terminate')
+
+            def wait(self, timeout=None):
+                calls.append(('wait', timeout))
+                if len([c for c in calls if isinstance(c, tuple) and c[0] == 'wait']) == 1:
+                    raise subprocess.TimeoutExpired('agy', timeout)
+                return -9
+
+            def kill(self):
+                calls.append('kill')
+
+        bridge.AgyInsideman._terminate_proc(StubbornProc())
+        self.assertEqual(calls, ['terminate', ('wait', 5), 'kill', ('wait', 5)])
+
+
 if __name__ == '__main__':
     unittest.main()

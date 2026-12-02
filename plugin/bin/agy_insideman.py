@@ -288,6 +288,11 @@ def check_attach(sess_dir):
                 "The Antigravity insideman is updating to the new reviewer rules. Wait for its handoff to finish, then attach again.",
                 file=sys.stderr,
             )
+        elif not parallel_pending and not rules_pending and record.get("handoffReason") == "runaway":
+            print(
+                "The Antigravity insideman is resetting its conversation after a runaway or stalled turn. Wait for its handoff to finish, then attach again.",
+                file=sys.stderr,
+            )
         else:
             print(
                 "The Antigravity insideman is changing modes. Wait for its handoff to finish, then attach again.",

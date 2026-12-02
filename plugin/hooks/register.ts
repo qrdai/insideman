@@ -177,7 +177,7 @@ const S = {
   feedback: perCop(() => [] as string[]), // what became of each insideman's notes, and peers'
   defaultCops: ['codex'] as Cop[], // INSIDEMAN_BACKENDS: the insidemen a session starts with
   codexEnv: {} as Record<string, string>, // INSIDEMAN_CODEX_MODEL / _EFFORT / _BIN / _PARALLEL_REVIEW, for its bridge and attach
-  agyEnv: {} as Record<string, string>, // INSIDEMAN_AGY_MODEL / _EFFORT / _BIN / _PARALLEL_REVIEW, for its bridge and attach
+  agyEnv: {} as Record<string, string>, // INSIDEMAN_AGY_* settings forwarded to its bridge and attach
   claudeEnv: {} as { model?: string; effort?: string }, // INSIDEMAN_MODEL / _EFFORT (insideman-run.sh reads them; shown in /insideman)
   home: '',
   realHome: '', // the account's home folder (password database), whatever HOME a settings file sets
@@ -520,6 +520,10 @@ async function init($: $T, isInteractive: boolean): Promise<void> {
   }
   if (agyBin) S.agyEnv.INSIDEMAN_AGY_BIN = agyBin
   S.agyEnv.INSIDEMAN_AGY_PARALLEL_REVIEW = own('INSIDEMAN_AGY_PARALLEL_REVIEW', await $.env.get('INSIDEMAN_AGY_PARALLEL_REVIEW')) === '1' ? '1' : '0'
+  const agyNonToolTimeout = own('INSIDEMAN_AGY_NON_TOOL_TIMEOUT', await $.env.get('INSIDEMAN_AGY_NON_TOOL_TIMEOUT'))?.trim()
+  const agyMaxTextChars = own('INSIDEMAN_AGY_MAX_TEXT_CHARS', await $.env.get('INSIDEMAN_AGY_MAX_TEXT_CHARS'))?.trim()
+  if (agyNonToolTimeout) S.agyEnv.INSIDEMAN_AGY_NON_TOOL_TIMEOUT = agyNonToolTimeout
+  if (agyMaxTextChars) S.agyEnv.INSIDEMAN_AGY_MAX_TEXT_CHARS = agyMaxTextChars
   S.claudeEnv = { model: (own('INSIDEMAN_MODEL', await $.env.get('INSIDEMAN_MODEL'))) || undefined, effort: (own('INSIDEMAN_EFFORT', await $.env.get('INSIDEMAN_EFFORT'))) || undefined }
   S.home = home
   S.codexRules = codexRulesOf(S.rules)
@@ -1288,7 +1292,7 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
           // Old-parent tool events are handled on this same chain before ready. The bridge waits for this snapshot
           // and its completed turn, so none of the queued activity can get ahead of the replacement's context.
           const { key, charter } = await threadKey($, s)
-          const reason = ev.handoffReason === 'rules' ? 'rules' : 'parallel'
+          const reason = ev.handoffReason === 'runaway' ? 'runaway' : ev.handoffReason === 'rules' ? 'rules' : 'parallel'
           const text = composeReviewerHandoff({
             previousThreadId: ev.handoff, transcriptPath: s.meta.transcriptPath,
             stateDir: stateOf(s), ledger: s.ledger, maxChars: LEDGER_MAX_CHARS, notes: s.notes, charter, goal: s.goal, reason,
@@ -1368,7 +1372,7 @@ async function onBridgeEvent($: $T, s: Sess, cop: Cop, bridge: Bridge, ev: Bridg
       if (cop === 'codex' && /^codex: (could not run|thread\/(start|resume)|thread settings|initialize|no system)/.test(ev.text)) {
         S.startError[cop] = clip(String(ev.text).replace(/^codex: /, ''), 300) // kept for the exit and failed messages after it
         S.lastError = `Codex insideman: ${S.startError[cop]}`
-      } else if (cop === 'agy' && /^agy: (could not run|init|no system|workspace|conversation resume|handoff|timed out)/.test(ev.text)) {
+      } else if (cop === 'agy' && /^agy: (could not run|init|no system|workspace|conversation resume|handoff|timed out|runaway|non-tool)/.test(ev.text)) {
         S.startError[cop] = clip(String(ev.text).replace(/^agy: /, ''), 300)
         S.lastError = `Antigravity insideman: ${S.startError[cop]}`
       }
@@ -2134,7 +2138,15 @@ function pendingSummary(st: Awaited<ReturnType<typeof threadBackendState>>): str
   const pendingNotes: string[] = []
   if (st.parallelPending) pendingNotes.push(`switching to ${st.target ? 'on' : 'off'}`)
   if (st.rulesPending) pendingNotes.push('updating reviewer rules')
-  if (!pendingNotes.length && st.handoff) pendingNotes.push(st.handoffReason === 'rules' ? 'rules update handoff in progress' : 'handoff in progress')
+  if (!pendingNotes.length && st.handoff) {
+    pendingNotes.push(
+      st.handoffReason === 'rules'
+        ? 'rules update handoff in progress'
+        : st.handoffReason === 'runaway'
+          ? 'recovery handoff in progress'
+          : 'handoff in progress',
+    )
+  }
   return `${st.effective ? 'on' : 'off'}${pendingNotes.length ? ` (${pendingNotes.join('; ')})` : ''}`
 }
 
@@ -2318,6 +2330,9 @@ async function runCommand($: $T, args: string): Promise<string> {
       if (parallel.pending) {
         if (!parallel.parallelPending && (parallel.rulesPending || parallel.handoffReason === 'rules')) {
           return `The ${LABEL[cop]} insideman is updating to the new reviewer rules. Wait for its handoff to finish, then attach again.`
+        }
+        if (!parallel.parallelPending && !parallel.rulesPending && parallel.handoffReason === 'runaway') {
+          return `The ${LABEL[cop]} insideman is resetting its conversation after a runaway or stalled turn. Wait for its handoff to finish, then attach again.`
         }
         return `The ${LABEL[cop]} insideman is changing modes. Wait for its handoff to finish, then attach again.`
       }

@@ -60,6 +60,11 @@ RESTART_WAIT_S = 900  # a restart (new prompt or model) lets the insideman finis
 HANDOFF_ACK_RETRY_S = 10  # time for the mod's serialized event handler to write the context snapshot
 AGY_START_TIMEOUT_DEFAULT = 60.0  # seconds to wait for agy `init` before terminating a hung startup
 AGY_TURN_TIMEOUT_DEFAULT = 900.0  # seconds of silence during an active agy turn before terminating to recover
+AGY_NON_TOOL_TIMEOUT_DEFAULT = 300.0  # seconds of continuous non-tool generation before rotating to a fresh conversation
+AGY_MAX_TEXT_CHARS_DEFAULT = 4000  # max plain assistant text chars in one non-tool segment before rotating
+AGY_MAX_RUNAWAY_ROTATIONS = 3  # max consecutive runaway-triggered rotations without a clean completed turn
+AGY_RUNAWAY_MARKER_RE = re.compile(r"<USER_REQUEST>|(?:\A|\r?\n)# Main session activity\s*·")
+AGY_ACTIVE_STATES = frozenset({"ACTIVE", "RUNNING", "PENDING", "IN_PROGRESS"})
 
 out_lock = threading.RLock()
 mod_dead = threading.Event()
@@ -889,6 +894,18 @@ class AgyInsideman:
         self.last_prompt_tokens = 0
         self.compacted_this_turn = False
         self.emitted_steps = set()
+        self.turn_plain_text = ""
+        self.turn_plain_step = None
+        self.turn_step_has_delta = False
+        self.turn_acted = False
+        self.active_tool_steps = set()
+        self.active_subagents = set()
+        self.waiting_for_subagents = False
+        self._turn_runaway_reason = None
+        self.non_tool_since = 0.0
+        self.runaway_rotations = 0
+        self._pending_runaway_handoff = False
+        self._runaway_prior_tid = None
         self.gen = 0
         self._force_new = False
         self.env_model = {k: os.environ[k] for k in ("INSIDEMAN_AGY_MODEL", "INSIDEMAN_AGY_EFFORT") if k in os.environ}
@@ -945,42 +962,192 @@ class AgyInsideman:
         except ValueError:
             return default
 
-    def check_timeouts(self):
-        """Terminate a hung startup (no `init`) or silent active turn so on_exit requeues messages."""
-        with self.state_lock:
-            proc = self.proc
-            ready = self.ready
-            busy = self.busy
-            started_at = self.started_at
-            last_activity = max(self.last_output, self.last_write_at)
-        if proc is None or proc.poll() is not None or getattr(proc, "_timed_out", False):
-            return False
-        now = time.time()
-        start_timeout = self._timeout_env("INSIDEMAN_AGY_START_TIMEOUT", AGY_START_TIMEOUT_DEFAULT)
-        turn_timeout = self._timeout_env("INSIDEMAN_AGY_TURN_TIMEOUT", AGY_TURN_TIMEOUT_DEFAULT)
-        reason = None
-        if not ready and start_timeout > 0 and started_at > 0 and now - started_at > start_timeout:
-            reason = f"agy: timed out waiting for init after {int(start_timeout)}s; terminating"
-        elif ready and busy and turn_timeout > 0 and last_activity > 0 and now - last_activity > turn_timeout:
-            reason = f"agy: turn silent for {int(turn_timeout)}s; terminating to recover"
-        if not reason:
-            return False
-        proc._timed_out = True
-        emit("log", text=reason)
+    @staticmethod
+    def _limit_env(var, default, cast=float):
+        """Parse a positive numeric limit from env; values <= 0 disable the limit, invalid values fall back to default."""
+        raw = os.environ.get(var)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            val = cast(raw.strip())
+        except ValueError:
+            return default
+        if val != val or val in (float("inf"), float("-inf")):
+            return default
+        return val if val > 0 else cast(0)
+
+    @staticmethod
+    def _terminate_proc(proc):
         try:
             proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
         except OSError:
             pass
+
+    def _reset_turn_tracking_locked(self, now=0.0):
+        self.turn_plain_text = ""
+        self.turn_plain_step = None
+        self.turn_step_has_delta = False
+        self.turn_acted = False
+        self.active_tool_steps = set()
+        self.active_subagents = set()
+        self.waiting_for_subagents = False
+        self._turn_runaway_reason = None
+        self.non_tool_since = now
+
+    def _discard_sent_locked(self, *, only_handoff=False, turn_id=None):
+        """Remove confirmed or obsolete sent files without requeuing them. Caller holds state_lock."""
+        handoff_name = f"handoff-{self.handoff_token}.json" if self.handoff_token else None
+        keep = []
+        removed_turns = set()
+        for path, tid in self.sent:
+            matches_turn = turn_id is None or tid == turn_id
+            matches_kind = (not only_handoff) or (bool(handoff_name) and os.path.basename(path) == handoff_name)
+            if matches_turn and matches_kind:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                removed_turns.add(tid)
+            else:
+                keep.append((path, tid))
+        self.sent = keep
+        if turn_id is None and not only_handoff:
+            self.unprocessed = []
+        elif removed_turns:
+            self.unprocessed = [t for t in self.unprocessed if t not in removed_turns]
+
+    def _check_plain_text_runaway(self, text):
+        if not text:
+            return None
+        match = AGY_RUNAWAY_MARKER_RE.search(text)
+        if match:
+            marker = match.group(0).strip()
+            return f"runaway output detected (marker {marker!r} in plain assistant text)"
+        max_chars = self._limit_env("INSIDEMAN_AGY_MAX_TEXT_CHARS", AGY_MAX_TEXT_CHARS_DEFAULT, int)
+        if max_chars > 0 and len(text) > max_chars:
+            return f"runaway output detected (plain assistant text exceeded {max_chars} chars)"
+        return None
+
+    def _abort_runaway(self, proc, log_reason, *, confirm_sent=None, turn_id=None, wait_exit=False, guard=None):
+        """Terminate a runaway or stalled agy turn and arm a fresh-conversation handoff rotation."""
+        with self.state_lock:
+            if proc is not None and (proc is not self.proc or getattr(proc, "_runaway_handled", False)):
+                return False
+            if guard is not None and not guard():
+                return False
+            if proc is not None:
+                proc._runaway_handled = True
+                proc.planned = True
+            target_turn = self.active_turn if turn_id is None else turn_id
+            should_confirm = self.turn_acted if confirm_sent is None else bool(confirm_sent)
+            if should_confirm:
+                self._discard_sent_locked(only_handoff=False, turn_id=target_turn)
+                self.last_result_at = time.time()
+            elif self.awaiting_handoff:
+                self._discard_sent_locked(only_handoff=True, turn_id=target_turn)
+            self.runaway_rotations += 1
+            prior_tid = self.handoff_prior if (self.awaiting_handoff and self.handoff_prior) else self.thread_id
+            if self.runaway_rotations <= AGY_MAX_RUNAWAY_ROTATIONS:
+                circuit_broken = False
+                self._pending_runaway_handoff = True
+                self._runaway_prior_tid = prior_tid
+            else:
+                circuit_broken = True
+                self._pending_runaway_handoff = False
+                self._runaway_prior_tid = None
+                self.start_failures = MAX_START_FAILURES
+        if circuit_broken:
+            emit(
+                "log",
+                text=(
+                    f"agy: {log_reason}; circuit breaker reached after "
+                    f"{AGY_MAX_RUNAWAY_ROTATIONS} consecutive runaway rotations"
+                ),
+            )
+        else:
+            emit("log", text=f"agy: {log_reason}; rotating to a fresh conversation")
+        write_status(self.state, self)
+        if proc is not None:
+            if wait_exit:
+                self._terminate_proc(proc)
+            else:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
         return True
+
+    def check_timeouts(self):
+        """Terminate hung startups, silent turns, or turns stuck in continuous non-tool generation."""
+        with self.state_lock:
+            proc = self.proc
+            ready = self.ready
+            busy = self.busy
+            started_at = self.started_at
+            last_activity = max(self.last_output, self.last_write_at)
+            non_tool_since = self.non_tool_since
+            has_active_tools = bool(self.active_tool_steps)
+            waiting_for_subagents = self.waiting_for_subagents
+        if (
+            proc is None
+            or proc.poll() is not None
+            or getattr(proc, "_timed_out", False)
+            or getattr(proc, "_runaway_handled", False)
+        ):
+            return False
+        now = time.time()
+        start_timeout = self._timeout_env("INSIDEMAN_AGY_START_TIMEOUT", AGY_START_TIMEOUT_DEFAULT)
+        turn_timeout = self._timeout_env("INSIDEMAN_AGY_TURN_TIMEOUT", AGY_TURN_TIMEOUT_DEFAULT)
+        non_tool_timeout = self._limit_env("INSIDEMAN_AGY_NON_TOOL_TIMEOUT", AGY_NON_TOOL_TIMEOUT_DEFAULT, float)
+        if not ready and start_timeout > 0 and started_at > 0 and now - started_at > start_timeout:
+            proc._timed_out = True
+            emit("log", text=f"agy: timed out waiting for init after {int(start_timeout)}s; terminating")
+            self._terminate_proc(proc)
+            return True
+        if ready and busy and turn_timeout > 0 and last_activity > 0 and now - last_activity > turn_timeout:
+            proc._timed_out = True
+            emit("log", text=f"agy: turn silent for {int(turn_timeout)}s; terminating to recover")
+            self._terminate_proc(proc)
+            return True
+        if (
+            ready
+            and busy
+            and not has_active_tools
+            and not waiting_for_subagents
+            and non_tool_timeout > 0
+            and non_tool_since > 0
+            and (now - non_tool_since) >= non_tool_timeout
+        ):
+            secs = int(non_tool_timeout) if non_tool_timeout >= 1 else round(non_tool_timeout, 2)
+            return self._abort_runaway(
+                proc,
+                f"non-tool generation exceeded {secs}s",
+                wait_exit=True,
+                guard=lambda: (
+                    self.ready
+                    and self.busy
+                    and not self.active_tool_steps
+                    and not self.waiting_for_subagents
+                    and self.non_tool_since > 0
+                    and (time.time() - self.non_tool_since) >= non_tool_timeout
+                    and not getattr(proc, "_timed_out", False)
+                ),
+            )
+        return False
 
     def switch_pending(self):
         target = self.cc.target_parallel_review(self.sess_dir)
         return (
-            target != self.parallel_review
+            self._pending_runaway_handoff
+            or target != self.parallel_review
             or target != self.cc.parallel_review(self.sess_dir)
             or self.cc.rules_switch_pending(self.sess_dir)
         )
@@ -1046,6 +1213,16 @@ class AgyInsideman:
             handoff, tid = handoff or tid, None
             handoff_reason = "parallel" if parallel_changed else "rules"
 
+        runaway_rollover = False
+        if self._pending_runaway_handoff:
+            prior = self._runaway_prior_tid or handoff or tid
+            runaway_rollover = True
+            if prior:
+                handoff, tid = prior, None
+                handoff_reason = "parallel" if parallel_changed else ("rules" if rules_changed else "runaway")
+            else:
+                tid = None
+
         fallback = False
         if self._force_new:
             tid, fallback, self._force_new = None, True, False
@@ -1083,9 +1260,10 @@ class AgyInsideman:
         proc._launch_ctx = {
             "tid": tid,
             "new": not tid,
-            "fallback": fallback,
+            "fallback": fallback or (runaway_rollover and not handoff),
             "handoff": handoff,
             "handoff_reason": handoff_reason,
+            "runaway_rollover": runaway_rollover,
             "target_hash": target_hash,
             "parallel_review": self.parallel_review,
         }
@@ -1103,6 +1281,7 @@ class AgyInsideman:
             self.emitted_steps = set()
             self.last_prompt_tokens = 0
             self.compacted_this_turn = False
+            self._reset_turn_tracking_locked()
             self.started_at = time.time()
         t_out = threading.Thread(target=self.read_stdout, args=(self.proc,), daemon=True)
         t_err = threading.Thread(target=self.read_stderr, args=(self.proc,), daemon=True)
@@ -1169,6 +1348,9 @@ class AgyInsideman:
             if proc is not self.proc:
                 return
             self.thread_id = cid
+            if ctx.get("runaway_rollover"):
+                self._pending_runaway_handoff = False
+                self._runaway_prior_tid = None
             self.awaiting_handoff = bool(ctx.get("handoff"))
             self.handoff_prior = ctx.get("handoff")
             self.handoff_reason = ctx.get("handoff_reason") if ctx.get("handoff") else None
@@ -1176,26 +1358,80 @@ class AgyInsideman:
             self.ready = True
         self.announce_ready(new=bool(ctx.get("new")), fallback=bool(ctx.get("fallback")))
 
-    def _handle_step_update(self, d):
+    def _handle_step_update(self, d, proc=None):
         su = d.get("step_update") if isinstance(d.get("step_update"), dict) else d
         cid = su.get("conversation_id") or d.get("conversation_id")
-        if not self.thread_id or cid != self.thread_id:
-            return
+        if not self.thread_id:
+            return None
+        target_proc = proc if proc is not None else self.proc
+        if cid != self.thread_id:
+            # Child subagent activity resets the parent's non-tool cap without counting as parent output/actions.
+            if isinstance(cid, str) and cid:
+                with self.state_lock:
+                    if (proc is None or proc is self.proc) and self.busy:
+                        self.non_tool_since = time.time()
+            return None
+        if self._turn_runaway_reason:
+            # A completed agent_response already flagged runaway after turn_acted, yet the turn continued past it.
+            reason = self._turn_runaway_reason
+            self._turn_runaway_reason = None
+            self._abort_runaway(target_proc, reason, confirm_sent=True)
+            return "abort"
         step_type = su.get("step_type")
         state = su.get("state")
         step_index = su.get("step_index")
         step_key = (cid, step_index, step_type) if step_index is not None else None
-        if step_type == "tool":
+        if step_type in ("tool", "subagent"):
+            now = time.time()
+            tool_key = step_index if step_index is not None else f"{step_type}:{su.get('tool_name') or ''}"
+            with self.state_lock:
+                self.turn_plain_text = ""
+                self.turn_plain_step = None
+                self.turn_step_has_delta = False
+                self.waiting_for_subagents = False
+                self.non_tool_since = now
+                if state in AGY_ACTIVE_STATES:
+                    self.active_tool_steps.add(tool_key)
+                elif state:
+                    self.active_tool_steps.discard(tool_key)
+            if step_type == "subagent":
+                if state == "DONE":
+                    sub_info = su.get("subagent_info") if isinstance(su.get("subagent_info"), dict) else {}
+                    subs = sub_info.get("subagents") if isinstance(sub_info.get("subagents"), list) else []
+                    with self.state_lock:
+                        for item in subs:
+                            if isinstance(item, dict) and isinstance(item.get("conversation_id"), str) and item["conversation_id"]:
+                                self.active_subagents.add(item["conversation_id"])
+                return None
             if state != "DONE":
-                return
+                return None
             tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
             if tool_info.get("error"):
-                return
+                return None
             if step_key is not None:
                 if step_key in self.emitted_steps:
-                    return
+                    return None
                 self.emitted_steps.add(step_key)
             raw_name = su.get("tool_name") or tool_info.get("name") or ""
+            if raw_name == "manage_subagents":
+                params = tool_info.get("parameters")
+                if isinstance(params, str):
+                    try:
+                        params = json.loads(params)
+                    except ValueError:
+                        params = {}
+                params = params if isinstance(params, dict) else {}
+                action = str(params.get("Action") or params.get("action") or "").lower()
+                with self.state_lock:
+                    if action == "kill_all":
+                        self.active_subagents.clear()
+                    elif action == "kill":
+                        cids = params.get("ConversationIds") or params.get("conversation_ids") or []
+                        if isinstance(cids, list):
+                            for scid in cids:
+                                if isinstance(scid, str):
+                                    self.active_subagents.discard(scid)
+                return None
             mapped = NOTE_TOOLS.get(raw_name)
             if mapped:
                 args = self._pop_spooled_tool_call(mapped)
@@ -1207,25 +1443,82 @@ class AgyInsideman:
                         except ValueError:
                             args = {}
                     args = args if isinstance(args, dict) else {}
+                with self.state_lock:
+                    self.turn_acted = True
                 emit("tool", name=mapped, input=args)
-        elif step_type == "checkpoint" and state in ("DONE", None):
+            return None
+        if step_type == "system_message":
+            with self.state_lock:
+                self.waiting_for_subagents = False
+                self.non_tool_since = time.time()
+                self.turn_plain_text = ""
+                self.turn_plain_step = None
+                self.turn_step_has_delta = False
+            return None
+        if step_type == "thinking":
+            with self.state_lock:
+                if self.waiting_for_subagents:
+                    self.waiting_for_subagents = False
+                    self.non_tool_since = time.time()
+            return None
+        if step_type == "checkpoint" and state in ("DONE", None):
             if step_key is not None:
                 if step_key in self.emitted_steps:
-                    return
+                    return None
                 self.emitted_steps.add(step_key)
             self.compacted_this_turn = True
             emit("compacted")
-        elif step_type == "agent_response" and state == "DONE":
-            usage = su.get("usage") if isinstance(su.get("usage"), dict) else {}
-            inp = usage.get("input_tokens")
-            cache_read = usage.get("cache_read_tokens") or 0
-            if isinstance(inp, int) and inp >= 0 and isinstance(cache_read, int) and cache_read >= 0:
-                prompt_tokens = inp + cache_read
-                if prompt_tokens > 0:
-                    if self.last_prompt_tokens >= 20000 and prompt_tokens < self.last_prompt_tokens * 0.5 and not self.compacted_this_turn:
-                        self.compacted_this_turn = True
-                        emit("compacted")
-                    self.last_prompt_tokens = prompt_tokens
+            return None
+        if step_type == "agent_response":
+            with self.state_lock:
+                if self.waiting_for_subagents:
+                    self.waiting_for_subagents = False
+                    self.non_tool_since = time.time()
+                if step_index is not None and step_index != self.turn_plain_step:
+                    self.turn_plain_step = step_index
+                    self.turn_step_has_delta = False
+                chunk = ""
+                raw_delta = su.get("text_delta")
+                if isinstance(raw_delta, str) and raw_delta:
+                    chunk = raw_delta
+                    self.turn_step_has_delta = True
+                elif state == "DONE" and not self.turn_step_has_delta:
+                    raw_text = su.get("text")
+                    if isinstance(raw_text, str) and raw_text:
+                        chunk = raw_text
+                if chunk:
+                    self.turn_plain_text += chunk
+                plain_text = self.turn_plain_text
+                acted = self.turn_acted
+            runaway_reason = self._check_plain_text_runaway(plain_text)
+            if runaway_reason:
+                if state == "DONE" and acted:
+                    with self.state_lock:
+                        self._turn_runaway_reason = runaway_reason
+                else:
+                    self._abort_runaway(target_proc, runaway_reason)
+                    return "abort"
+            else:
+                max_chars = self._limit_env("INSIDEMAN_AGY_MAX_TEXT_CHARS", AGY_MAX_TEXT_CHARS_DEFAULT, int)
+                if max_chars <= 0 and len(plain_text) > 4096:
+                    with self.state_lock:
+                        # Bound buffer memory when char cap is disabled while preserving cross-chunk marker matching.
+                        self.turn_plain_text = " " + self.turn_plain_text[-2048:]
+            if state == "DONE":
+                usage = su.get("usage") if isinstance(su.get("usage"), dict) else {}
+                inp = usage.get("input_tokens")
+                cache_read = usage.get("cache_read_tokens") or 0
+                if isinstance(inp, int) and inp >= 0 and isinstance(cache_read, int) and cache_read >= 0:
+                    prompt_tokens = inp + cache_read
+                    if prompt_tokens > 0:
+                        if self.last_prompt_tokens >= 20000 and prompt_tokens < self.last_prompt_tokens * 0.5 and not self.compacted_this_turn:
+                            self.compacted_this_turn = True
+                            emit("compacted")
+                        self.last_prompt_tokens = prompt_tokens
+                with self.state_lock:
+                    if self.active_subagents and not self.active_tool_steps and not self._turn_runaway_reason:
+                        self.waiting_for_subagents = True
+        return None
 
     def _handle_result(self, proc, d):
         res = d.get("result") if isinstance(d.get("result"), dict) else d
@@ -1236,20 +1529,46 @@ class AgyInsideman:
         is_error = (status not in (None, "SUCCESS", "completed")) or bool(res.get("error"))
         now = time.time()
         with self.state_lock:
-            if proc is not self.proc:
-                return
+            if proc is not self.proc or getattr(proc, "_runaway_handled", False):
+                return False
             if not self.ready:
                 err_msg = str(res.get("error") or status or "pre-init error")
                 proc._init_error = err_msg
                 emit("log", text=f"agy: init failed: {err_msg}")
-                return
+                return False
+            runaway_reason = self._turn_runaway_reason
+            if not runaway_reason:
+                res_text = res.get("response")
+                if isinstance(res_text, str) and res_text:
+                    match = AGY_RUNAWAY_MARKER_RE.search(res_text)
+                    if match:
+                        marker = match.group(0).strip()
+                        runaway_reason = f"runaway output detected (marker {marker!r} in assistant response)"
+            was_handoff = self.awaiting_handoff
+            acted = self.turn_acted
             turn_id = self.active_turn
             self.active_turn = None
-            self.busy = False
+            if not runaway_reason:
+                self.busy = False
             self.compacted_this_turn = False
+            self._reset_turn_tracking_locked()
             self.last_result_at = now
-            if not self.awaiting_handoff and not is_error:
+            if not was_handoff and not is_error and not runaway_reason:
                 self.start_failures = 0
+                self.runaway_rotations = 0
+        if runaway_reason:
+            if acted and not was_handoff:
+                self.confirm(turn_id, failed=is_error)
+                write_status(self.state, self)
+                emit(
+                    "turn_end",
+                    cost=None,
+                    is_error=is_error,
+                    subtype=status or ("ERROR" if is_error else "SUCCESS"),
+                    tokens=self.tokens,
+                )
+            self._abort_runaway(proc, runaway_reason, confirm_sent=False, turn_id=turn_id)
+            return True
         self.confirm(turn_id, failed=is_error)
         write_status(self.state, self)
         emit(
@@ -1259,12 +1578,15 @@ class AgyInsideman:
             subtype=status or ("ERROR" if is_error else "SUCCESS"),
             tokens=self.tokens,
         )
+        return False
 
     def read_stdout(self, proc):
         try:
             for line in proc.stdout:
                 if proc is not self.proc:
                     continue
+                if getattr(proc, "_runaway_handled", False):
+                    break
                 try:
                     d = json.loads(line)
                 except ValueError:
@@ -1274,9 +1596,11 @@ class AgyInsideman:
                 if ev == "init":
                     self._handle_init(proc, d)
                 elif ev == "step_update":
-                    self._handle_step_update(d)
+                    if self._handle_step_update(d, proc=proc) == "abort":
+                        break
                 elif ev == "result":
-                    self._handle_result(proc, d)
+                    if self._handle_result(proc, d):
+                        break
                 elif ev == "error":
                     err_text = d.get("error") or d.get("message") or json.dumps(d)[:500]
                     if not self.ready:
@@ -1287,7 +1611,14 @@ class AgyInsideman:
                 proc.stdout.close()
             except OSError:
                 pass
-        code = proc.wait()
+        try:
+            code = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            code = proc.wait()
         try:
             with self.write_lock:
                 proc.stdin.close()
@@ -1324,6 +1655,7 @@ class AgyInsideman:
             self.busy = False
             self.ready = False
             self.active_turn = None
+            self._reset_turn_tracking_locked()
             self.requeue_locked()
         return was_ready
 
@@ -1421,10 +1753,12 @@ class AgyInsideman:
                     except OSError:
                         pass
                 return False
+            now = time.time()
             self.active_turn = turn_id
             self.busy = True
             self.compacted_this_turn = False
-            self.last_write_at = time.time()
+            self._reset_turn_tracking_locked(now=now)
+            self.last_write_at = now
             for _, moved in moved_pairs:
                 self.sent.append((moved, turn_id))
             self.unprocessed.append(turn_id)
@@ -1443,6 +1777,7 @@ class AgyInsideman:
                     if self.active_turn == turn_id:
                         self.active_turn = None
                         self.busy = False
+                        self._reset_turn_tracking_locked()
             for orig, moved in moved_pairs:
                 try:
                     os.replace(moved, orig)
@@ -1637,6 +1972,13 @@ def handoff_text(msg, waiting):
     return text
 
 
+def failed_message(cop):
+    """Failure text emitted when the bridge stops after hitting its start-failure or runaway circuit-breaker limit."""
+    if getattr(cop, "runaway_rotations", 0) > AGY_MAX_RUNAWAY_ROTATIONS:
+        return "the Antigravity insideman hit consecutive runaway turns; restart or resume to retry"
+    return f"the insideman failed to start {cop.start_failures} times in a row"
+
+
 def main():
     sess_dir, insideman_id, mode, main_cwd = sys.argv[1:5]
     owner = sys.argv[5] if len(sys.argv) > 5 else ""
@@ -1737,9 +2079,9 @@ def main():
             stop()
         if cop.start_failures >= MAX_START_FAILURES:
             close_permit(state)
-            if has_handoff and cop.alive():  # handoff failures can occur in an otherwise live reviewer process
+            if has_handoff:  # join reader threads / on_exit even when the reviewer exited quickly (e.g. circuit breaker)
                 cop.close(wait=30)
-            emit("failed", text=f"the insideman failed to start {cop.start_failures} times in a row")
+            emit("failed", text=failed_message(cop))
             return
         if permit_hold and (not cop.alive() or cop.quiet(0.5) or time.time() > permit_until):
             # the turn of the user's own message has ended (or the insideman is gone, or the permit expired). Nothing
@@ -1829,6 +2171,8 @@ def main():
                         if cop.handoff_requests >= MAX_START_FAILURES:
                             if getattr(cop, "handoff_reason", None) == "rules":
                                 emit("log", text=f"{cop.backend_name}: did not receive the rules-update handoff context; restart or resume to retry")
+                            elif getattr(cop, "handoff_reason", None) == "runaway":
+                                emit("log", text=f"{cop.backend_name}: did not receive the recovery handoff context after conversation reset; restart or resume to retry")
                             else:
                                 emit("log", text=f"{cop.backend_name}: did not receive the handoff context; retry /insideman parallel")
                             cop.start_failures = MAX_START_FAILURES

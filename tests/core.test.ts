@@ -507,6 +507,12 @@ describe('revision tagging, rules handoff, and combined wake replies', () => {
     expect(agyText).toContain('new designated Antigravity reviewer')
     expect(agyText).toContain('Existing Antigravity-authored notes are yours to follow up')
     expect(agyText).toContain("other insidemen's notes (Claude, Codex) are not yours to retract or resolve")
+
+    const runawayText = composeReviewerHandoff({ ...base, reason: 'runaway', label: 'Antigravity', otherLabels: ['Claude', 'Codex'] })
+    expect(runawayText).toContain('# Antigravity reviewer handoff')
+    expect(runawayText).toContain('The previous reviewer conversation was reset after a runaway or stalled turn.')
+    expect(runawayText).not.toContain('parallel-review mode')
+    expect(runawayText).not.toContain('reviewer rules were updated')
   })
 
   test('composeWakeLines produces self-contained replacement instructions and preserves keepGoing', () => {

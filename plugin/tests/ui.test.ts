@@ -11,6 +11,7 @@ type Harness = {
   dropNextPrompt: { reason: string | null }
   spawnCount: () => number
   spawnedArgvs: string[][]
+  spawnedEnvs: Record<string, string | undefined>[]
   settle: () => Promise<void>
   endSession: () => Promise<void>
 }
@@ -20,11 +21,13 @@ async function bootPlugin(
   on: On,
   extraEnv: Record<string, string> = {},
   seedFiles: Record<string, string> = {},
+  readyOverride?: Record<string, unknown>,
 ): Promise<Harness> {
   const files = new Map<string, string>(Object.entries(seedFiles))
   const submittedPrompts: { text: string; context?: readonly string[]; appendCountAtSubmit: number }[] = []
   const dropNextPrompt: { reason: string | null } = { reason: null }
   const spawnedArgvs: string[][] = []
+  const spawnedEnvs: Record<string, string | undefined>[] = []
   let spawnCount = 0
   const clock = mock.clock(on)
   mock.env(on, { HOME: '/home/test', PATH: '/usr/bin:/bin', ...extraEnv })
@@ -96,8 +99,9 @@ async function bootPlugin(
   on('process.spawn', async function* (_$, e) {
     spawnCount++
     spawnedArgvs.push([...e.argv])
+    spawnedEnvs.push({ ...(e.env ?? {}) })
     const backend = e.argv[e.argv.length - 1] === 'agy' ? 'agy' : 'codex'
-    yield { stream: 'stdout' as const, text: JSON.stringify({ event: 'ready', session_id: `${backend}-t1`, new: true }) + '\n' }
+    yield { stream: 'stdout' as const, text: JSON.stringify({ event: 'ready', session_id: `${backend}-t1`, new: true, ...(readyOverride ?? {}) }) + '\n' }
     if (spawnCount === 1) {
       // Wait for F1 to be opened (turn.complete -> flush -> openFinal runs right after ensureBridge returns)
       await clock.sleep(10)
@@ -148,6 +152,7 @@ async function bootPlugin(
     dropNextPrompt,
     spawnCount: () => spawnCount,
     spawnedArgvs,
+    spawnedEnvs,
     settle: async () => {
       await clock.advance(20)
       await clock.settle()
@@ -818,6 +823,65 @@ describe('Layer 2 UI polish and revision lifecycle hooks', () => {
       expect(rulesFile).toBeDefined()
       expect(JSON.parse(rulesFile!).rulesHash).toMatch(/^[a-f0-9]{16}$/)
       expect(JSON.parse(rulesFile!).rulesHash).not.toBe('0000000000000000')
+    } finally {
+      await h.endSession()
+    }
+  })
+
+  test('Antigravity forwards runaway guard env vars and handles runaway recovery handoff reason cleanly', async ($, on) => {
+    const runCmd = (args: string) => $.command.run({ command: 'insideman', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+    const sessRoot = '/home/test/.claude/insideman/sessions/sess-ui-test'
+    const token = '0123456789abcdef0123456789abcdef'
+    const h = await bootPlugin(
+      $,
+      on,
+      {
+        INSIDEMAN_BACKENDS: 'agy',
+        INSIDEMAN_AGY_NON_TOOL_TIMEOUT: '180',
+        INSIDEMAN_AGY_MAX_TEXT_CHARS: '0',
+      },
+      {
+        [`${sessRoot}/state/agy/thread.json`]: JSON.stringify({
+          threadId: 'agy-t2',
+          previousThreadId: 'agy-t1',
+          parallelReview: false,
+          handoffPending: true,
+          handoffReason: 'runaway',
+        }),
+      },
+      {
+        handoff: 'agy-t1',
+        handoffToken: token,
+        handoffReason: 'runaway',
+      },
+    )
+    try {
+      await h.settle()
+      expect(h.spawnCount()).toBe(1)
+      expect(h.spawnedEnvs[0]?.INSIDEMAN_AGY_NON_TOOL_TIMEOUT).toBe('180')
+      expect(h.spawnedEnvs[0]?.INSIDEMAN_AGY_MAX_TEXT_CHARS).toBe('0')
+
+      const handoffPath = `${sessRoot}/state/agy/inbox/handoff-${token}.json`
+      expect(h.files.has(handoffPath)).toBe(true)
+      const handoffPayload = JSON.parse(h.files.get(handoffPath)!) as { text: string }
+      expect(handoffPayload.text).toContain('The previous reviewer conversation was reset after a runaway or stalled turn.')
+
+      // Keep rulesHash aligned with current rules.json so only handoffReason='runaway' is pending
+      const currentRulesHash = JSON.parse(h.files.get(`${sessRoot}/state/agy/rules.json`)!).rulesHash as string
+      h.files.set(`${sessRoot}/state/agy/thread.json`, JSON.stringify({
+        threadId: 'agy-t2',
+        previousThreadId: 'agy-t1',
+        parallelReview: false,
+        rulesHash: currentRulesHash,
+        handoffPending: true,
+        handoffReason: 'runaway',
+      }))
+
+      const status = await runCmd('status')
+      expect(status.text).toContain('recovery handoff in progress')
+
+      const attach = await runCmd('attach agy')
+      expect(attach.text).toContain('resetting its conversation after a runaway or stalled turn')
     } finally {
       await h.endSession()
     }

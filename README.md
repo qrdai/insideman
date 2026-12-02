@@ -134,6 +134,8 @@ Set these in the `env` block of `~/.claude/settings.json` or your shell environm
 | `INSIDEMAN_CODEX_PARALLEL_REVIEW` | `0` | Set to `1` to allow the Codex insideman to delegate independent review checks to Codex subagents |
 | `INSIDEMAN_AGY_MODEL`, `INSIDEMAN_AGY_EFFORT`, `INSIDEMAN_AGY_BIN` | `gemini-4-neon`, `xhigh`, `agy` on `PATH` | Antigravity (`agy`) insideman model, effort, and binary |
 | `INSIDEMAN_AGY_PARALLEL_REVIEW` | `0` | Set to `1` to allow the Antigravity insideman to delegate larger checks to read-only subagents defined via `define_subagent` |
+| `INSIDEMAN_AGY_NON_TOOL_TIMEOUT` | `300` | Max seconds of continuous non-tool generation per Antigravity turn before rotating to a fresh conversation (`<= 0` disables; paused during active tools and subagents) |
+| `INSIDEMAN_AGY_MAX_TEXT_CHARS` | `4000` | Max plain assistant text characters in one non-tool segment for Antigravity before rotating to a fresh conversation (`<= 0` disables; excludes thinking and tool payloads) |
 | `INSIDEMAN_MODEL`, `INSIDEMAN_EFFORT` | `claude-opus-5-5`, `medium` | Claude insideman model and effort |
 | `INSIDEMAN_REVIEW_MODE` | `stream` | `stream`, `turn`, or `agent-end` |
 | `INSIDEMAN_REVIEW_INTERVAL` | `1` | Send every N updates/stops in `turn` or `agent-end` mode |
